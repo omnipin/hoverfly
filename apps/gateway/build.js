@@ -3,7 +3,7 @@
 // pkg/ (built via `cargo build --target wasm32-... && wasm-bindgen`).
 
 import * as esbuild from 'esbuild'
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -66,21 +66,27 @@ const options = {
   logLevel: 'info',
   define: {
     'process.env.NODE_ENV': '"production"',
-    // Build version, used by the boot shell to reload at most once per deploy
-    // when a new service worker takes over. Derived from the vendored wasm's
-    // content hash; falls back to the build timestamp. (The daemon
-    // SharedWorker's URL + name are deliberately NOT versioned — see
-    // DAEMON_WORKER_SCRIPT in src/shared/config.ts.)
-    __GW_VERSION__: JSON.stringify(daemonVersion())
+    // Build version: a content hash of the vendored wasm plus the gateway
+    // sources. The boot shell uses it to reload at most once per deploy when
+    // a new service worker takes over, and the broker frame keys the daemon
+    // SharedWorker by it so a new deploy starts a daemon with the new code
+    // (see DAEMON_WORKER_SCRIPT in src/shared/config.ts).
+    __GW_VERSION__: JSON.stringify(buildVersion())
   }
 }
 
-/** Short content hash of the vendored wasm. Falls back to the build time if
- *  pkg/ isn't present. */
-function daemonVersion () {
+/** Short content hash of the vendored wasm and every file under src/, so a
+ *  JS-only deploy bumps it too. Falls back to the build time if pkg/ isn't
+ *  present. */
+function buildVersion () {
   try {
-    const wasm = readFileSync(resolve(pkg, 'hoverfly_bg.wasm'))
-    return createHash('sha256').update(wasm).digest('hex').slice(0, 12)
+    const h = createHash('sha256').update(readFileSync(resolve(pkg, 'hoverfly_bg.wasm')))
+    for (const f of readdirSync(resolve(here, 'src'), { recursive: true, withFileTypes: true })) {
+      if (!f.isFile()) continue
+      const path = resolve(f.parentPath ?? f.path, f.name)
+      h.update(path.slice(here.length)).update(readFileSync(path))
+    }
+    return h.digest('hex').slice(0, 12)
   } catch {
     return 't' + Date.now().toString(36)
   }
