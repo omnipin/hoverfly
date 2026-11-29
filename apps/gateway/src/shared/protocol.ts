@@ -40,10 +40,24 @@ interface WithId { id: number }
 type DaemonRequestBody =
   | { kind: 'status' }
   | { kind: 'discover', bootstrap?: string, waitSecs?: number }
-  | { kind: 'fetchPath', refHex: string, path: string }
+  /** `refHex` is the root to look `path` up in (already resolved by the SW).
+   *  `ownerRef` is the reference the requesting content origin is named by,
+   *  for attributing progress to that shell; defaults to `refHex`. */
+  | { kind: 'fetchPath', refHex: string, path: string, ownerRef?: string }
+  /** Resolve a reference to the immutable manifest root it points at now. */
+  | { kind: 'resolveRoot', refHex: string }
 
 export interface StatusResponse extends WithId { kind: 'status', status: DaemonStatus }
 export interface DiscoverResponse extends WithId { kind: 'discover', ok: boolean, status: DaemonStatus, error?: string }
+export interface ResolveRootResponse extends WithId {
+  kind: 'resolveRoot'
+  ok: boolean
+  /** Hex of the immutable manifest root the reference points at now. */
+  root?: string
+  /** True iff the reference is a feed, so `root` can move on a later visit. */
+  feedResolved?: boolean
+  error?: string
+}
 export interface FetchPathResponse extends WithId {
   kind: 'fetchPath'
   ok: boolean
@@ -54,6 +68,9 @@ export interface FetchPathResponse extends WithId {
   /** True iff the reference resolved through a feed manifest (mutable content).
    *  The SW must not cache such responses as immutable — see sw.ts. */
   mutable?: boolean
+  /** Hex of the immutable manifest root the path was served from: the
+   *  reference itself, or the feed's head at fetch time. */
+  resolvedRoot?: string
 }
 
 export const ATTACH = 'attach'
@@ -104,7 +121,8 @@ export class DaemonRpc {
 
   status (): Promise<StatusResponse> { return this.send({ kind: 'status' }) }
   discover (bootstrap?: string, waitSecs?: number): Promise<DiscoverResponse> { return this.send({ kind: 'discover', bootstrap, waitSecs }) }
-  fetchPath (refHex: string, path: string): Promise<FetchPathResponse> { return this.send({ kind: 'fetchPath', refHex, path }) }
+  fetchPath (refHex: string, path: string, ownerRef?: string): Promise<FetchPathResponse> { return this.send({ kind: 'fetchPath', refHex, path, ownerRef }) }
+  resolveRoot (refHex: string): Promise<ResolveRootResponse> { return this.send({ kind: 'resolveRoot', refHex }) }
 }
 
 /**

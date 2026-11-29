@@ -18,9 +18,8 @@ use wasm_bindgen::prelude::*;
 
 use crate::DEFAULT_DOH_URL;
 use crate::client::{
-    RetrievalCache, UploadFile, UploadStreamer, fetch_bytes_cached_ex,
-    fetch_manifest_path_cached_meta, list_manifest_ex, upload_bytes_ex, upload_collection,
-    upload_file_with_manifest_ex,
+    RetrievalCache, UploadFile, UploadStreamer, fetch_bytes_cached_ex, list_manifest_ex,
+    upload_bytes_ex, upload_collection, upload_file_with_manifest_ex,
 };
 use crate::doh::Doh;
 use crate::peers::PeerStore;
@@ -376,6 +375,11 @@ impl HoverflyClient {
     /// there just doubled cold-start dialing (retrieval pool + then the upload's
     /// own pushsync pool) and made bring-up far slower than the native pusher for
     /// no benefit. Gateway callers omit it to keep the fetch-warming behavior.
+    ///
+    /// `eager_discovery` (default `true`): run one discovery round before the
+    /// warm-up and before returning. Pass `false` when the loaded peer store
+    /// is already a fresh, healthchecked seed: the round would only delay the
+    /// first fetch, and the maintenance loop still re-discovers periodically.
     pub async fn start(
         &self,
         bootstrap: String,
@@ -383,8 +387,10 @@ impl HoverflyClient {
         wait_secs: u32,
         warm_pool: Option<u32>,
         skip_prewarm: Option<bool>,
+        eager_discovery: Option<bool>,
     ) -> Result<usize, JsError> {
         let skip_prewarm = skip_prewarm.unwrap_or(false);
+        let eager_discovery = eager_discovery.unwrap_or(true);
         // 0 (or omitted -> default 0) => unlimited: dial every reachable peer.
         // `prewarm` treats usize::MAX as "no cap" (it never reaches the target,
         // so it drains the whole candidate list).
@@ -396,15 +402,19 @@ impl HoverflyClient {
             .parse()
             .map_err(|e: libp2p::multiaddr::Error| into_js_err(e))?;
 
-        // Eager initial fill — the first fetch should not start cold.
-        merge_discovered(
-            &self.transport,
-            &self.doh,
-            &self.peers,
-            &bootstrap_ma,
-            Duration::from_secs(wait_secs as u64),
-        )
-        .await;
+        // Eager initial fill — the first fetch should not start cold. Skipped
+        // when the caller's seed already covers the network (the gateway: a
+        // crawl adds nothing and would hold the first fetch for its full wait).
+        if eager_discovery {
+            merge_discovered(
+                &self.transport,
+                &self.doh,
+                &self.peers,
+                &bootstrap_ma,
+                Duration::from_secs(wait_secs as u64),
+            )
+            .await;
+        }
 
         // Eager pool warm-up: open the warm retrieval-session pool now, off the
         // freshly-filled peer store, so `connectedPeerCount` is non-zero before
@@ -593,7 +603,7 @@ impl HoverflyClient {
     ) -> Result<ManifestFetch, JsError> {
         let _guard = FetchGuard::new(&self.inflight_fetches);
         let peers = self.peers.borrow().clone();
-        let (bytes, content_type, feed_resolved) = fetch_manifest_path_cached_meta(
+        let f = crate::client::fetch_manifest_path_cached_full(
             &self.transport,
             &peers,
             &root_hex,
@@ -605,8 +615,38 @@ impl HoverflyClient {
         .await
         .map_err(into_js_err)?;
         Ok(ManifestFetch {
-            bytes,
-            content_type,
+            bytes: f.bytes,
+            content_type: f.content_type,
+            feed_resolved: f.feed_resolved,
+            resolved_root: hex::encode(f.resolved_root.as_bytes()),
+        })
+    }
+
+    /// Resolve `ref_hex` to the immutable manifest root it points at right
+    /// now, without fetching a path: the reference itself, or a feed's current
+    /// head. The gateway keys its content cache by this root, so a feed-backed
+    /// site's unchanged files are served from cache while the feed itself is
+    /// re-resolved on every visit.
+    #[wasm_bindgen(js_name = "resolveRoot")]
+    pub async fn resolve_root(
+        &self,
+        ref_hex: String,
+        max_retries: usize,
+    ) -> Result<ResolvedRef, JsError> {
+        let _guard = FetchGuard::new(&self.inflight_fetches);
+        let peers = self.peers.borrow().clone();
+        let (root, feed_resolved) = crate::client::resolve_root_cached(
+            &self.transport,
+            &peers,
+            &ref_hex,
+            max_retries,
+            FETCH_CONCURRENCY,
+            &self.cache,
+        )
+        .await
+        .map_err(into_js_err)?;
+        Ok(ResolvedRef {
+            root: hex::encode(root.as_bytes()),
             feed_resolved,
         })
     }
@@ -973,6 +1013,29 @@ pub struct ManifestFetch {
     bytes: Vec<u8>,
     content_type: Option<String>,
     feed_resolved: bool,
+    resolved_root: String,
+}
+
+/// Result of [`HoverflyClient::resolve_root`].
+#[wasm_bindgen]
+pub struct ResolvedRef {
+    root: String,
+    feed_resolved: bool,
+}
+
+#[wasm_bindgen]
+impl ResolvedRef {
+    /// Hex of the immutable manifest root the reference points at now.
+    #[wasm_bindgen(getter)]
+    pub fn root(&self) -> String {
+        self.root.clone()
+    }
+
+    /// True iff the reference is a feed (so `root` can move later).
+    #[wasm_bindgen(getter, js_name = "feedResolved")]
+    pub fn feed_resolved(&self) -> bool {
+        self.feed_resolved
+    }
 }
 
 #[wasm_bindgen]
@@ -997,6 +1060,13 @@ impl ManifestFetch {
     #[wasm_bindgen(getter, js_name = "feedResolved")]
     pub fn feed_resolved(&self) -> bool {
         self.feed_resolved
+    }
+
+    /// Hex of the immutable manifest root the path was resolved in (the
+    /// reference itself, or the feed's head at fetch time).
+    #[wasm_bindgen(getter, js_name = "resolvedRoot")]
+    pub fn resolved_root(&self) -> String {
+        self.resolved_root.clone()
     }
 }
 

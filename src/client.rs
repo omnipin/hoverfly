@@ -1567,6 +1567,42 @@ pub async fn fetch_manifest_path_cached_meta(
     concurrency: usize,
     cache: &RetrievalCache,
 ) -> Result<(Vec<u8>, Option<String>, bool), ClientError> {
+    let f = fetch_manifest_path_cached_full(
+        transport,
+        peers,
+        root_hex,
+        path,
+        max_retries_per_chunk,
+        concurrency,
+        cache,
+    )
+    .await?;
+    Ok((f.bytes, f.content_type, f.feed_resolved))
+}
+
+/// A manifest-path fetch together with the root it was served from.
+pub struct ManifestPathFetch {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+    /// True iff the reference resolved through a feed (mutable content).
+    pub feed_resolved: bool,
+    /// The content-addressed manifest root the path was looked up in: the
+    /// reference itself, or the feed's current head. Immutable either way,
+    /// so a gateway can cache by it even for feed-backed sites.
+    pub resolved_root: ChunkAddress,
+}
+
+/// Like [`fetch_manifest_path_cached_meta`], also returning the immutable
+/// root the path was resolved against.
+pub async fn fetch_manifest_path_cached_full(
+    transport: &Transport,
+    peers: &PeerStore,
+    root_hex: &str,
+    path: &str,
+    max_retries_per_chunk: usize,
+    concurrency: usize,
+    cache: &RetrievalCache,
+) -> Result<ManifestPathFetch, ClientError> {
     let root = parse_root(root_hex)?;
     // Single store shared between path lookup and content fetch; the
     // root chunk is hit by both phases so the cache saves a round-trip.
@@ -1578,7 +1614,34 @@ pub async fn fetch_manifest_path_cached_meta(
     } = resolve_feed_root(&store, root, Some(cache)).await?;
     let (target, content_type) = lookup_manifest_path(&store, root, path).await?;
     let bytes = join_target(&store, target, concurrency, None).await?;
-    Ok((bytes, content_type, feed_resolved))
+    Ok(ManifestPathFetch {
+        bytes,
+        content_type,
+        feed_resolved,
+        resolved_root: root,
+    })
+}
+
+/// Resolve a reference to the immutable manifest root it currently points
+/// at, without fetching any path: the reference itself for content-addressed
+/// roots, the feed's current head for feed manifests. Returns the root and
+/// whether a feed was involved.
+pub async fn resolve_root_cached(
+    transport: &Transport,
+    peers: &PeerStore,
+    root_hex: &str,
+    max_retries_per_chunk: usize,
+    concurrency: usize,
+    cache: &RetrievalCache,
+) -> Result<(ChunkAddress, bool), ClientError> {
+    let root = parse_root(root_hex)?;
+    let store =
+        NetworkedStore::with_cache(transport, peers, max_retries_per_chunk, concurrency, cache);
+    let ResolvedRoot {
+        root,
+        feed_resolved,
+    } = resolve_feed_root(&store, root, Some(cache)).await?;
+    Ok((root, feed_resolved))
 }
 
 /// Like [`fetch_manifest_path_ex`], but drives a byte-based `progress` callback

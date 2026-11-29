@@ -111,6 +111,20 @@ export const FETCH_RETRIES = 24
  */
 export const PREWARM_SESSIONS = 0
 /**
+ * Dialable peers the loaded seed must provide for the daemon to skip its eager
+ * discovery round and become ready at once. Mainnet has only a few dozen
+ * browser-dialable hosts and the CDN seed lists them all, so below this the
+ * seed must have failed to load (bundled snapshot or saved store only) and a
+ * crawl before the first fetch is worth its wait.
+ */
+export const MIN_SEED_PEERS = 8
+/**
+ * How long (ms) the service worker reuses one feed resolution for a content
+ * origin: long enough for one page load's burst of asset requests to share a
+ * single feed lookup, short enough that the next visit re-resolves the feed.
+ */
+export const FEED_ROOT_REUSE_MS = 15_000
+/**
  * Total budget (ms) for one service-worker fetch event. Chrome hard-kills a
  * service worker whose event hasn't settled within ~5 minutes, and the request
  * then dies as a bare network error. Staying under the cap keeps the worst case
@@ -178,4 +192,4 @@ export const IDB_FEED_HINTS_KEY = 'feed-hints-json'
 export const IDB_CHUNKS_DB = 'hoverfly-gw-chunks'
 
 // ---- caching ----
-export const CONTENT_CACHE = 'swarm-content-v2'
+export const CONTENT_CACHE = 'swarm-content-v3'
