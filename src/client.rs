@@ -1222,6 +1222,15 @@ pub async fn discover_recursive_with_progress(
     let mut all: Vec<Peer> = Vec::new();
     let mut seen_overlays: HashSet<String> = HashSet::new();
     let mut frontier: Vec<Multiaddr> = resolved;
+    // Browser builds dial one overlay per IPv4 host in later rounds. Mainnet's
+    // `/wss` peers sit behind a few dozen hosts with up to ~150 overlays each,
+    // and a browser throttles WebSocket dials to one host. Crawling every
+    // overlay ran for about a minute and stalled fetches sharing the
+    // connection driver. Every overlay still lands in the result.
+    let mut crawled_hosts: HashSet<std::net::Ipv4Addr> = HashSet::new();
+    for ma in &frontier {
+        admit_host(&mut crawled_hosts, ma);
+    }
 
     for round in 0..max_rounds {
         if frontier.is_empty() {
@@ -1292,7 +1301,11 @@ pub async fn discover_recursive_with_progress(
                             // a ws address per peer; native builds can use
                             // either, WASM builds only ws.)
                             if let Some(u) = p.first_dialable_underlay() {
-                                next_frontier.push(u);
+                                if !cfg!(target_arch = "wasm32")
+                                    || admit_host(&mut crawled_hosts, &u)
+                                {
+                                    next_frontier.push(u);
+                                }
                             }
                             all.push(p);
                         }
@@ -1323,6 +1336,22 @@ pub async fn discover_recursive_with_progress(
     }
 
     Ok(all)
+}
+
+/// Record `ma`'s IPv4 host in `hosts`: `true` the first time a host is seen,
+/// and for an address without an IPv4 component.
+pub(crate) fn admit_host(
+    hosts: &mut std::collections::HashSet<std::net::Ipv4Addr>,
+    ma: &Multiaddr,
+) -> bool {
+    use libp2p::multiaddr::Protocol;
+    match ma.iter().find_map(|p| match p {
+        Protocol::Ip4(ip) => Some(ip),
+        _ => None,
+    }) {
+        Some(ip) => hosts.insert(ip),
+        None => true,
+    }
 }
 
 /// Fetch arbitrary-size content addressed by `root` (32-byte content address).
@@ -4414,6 +4443,24 @@ impl WedgeState {
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             WedgeVerdict::Rotate
         }
+    }
+}
+
+#[cfg(test)]
+mod crawl_host_tests {
+    use super::admit_host;
+    use libp2p::Multiaddr;
+    use std::collections::HashSet;
+
+    #[test]
+    fn admits_one_address_per_ipv4_host() {
+        let ma = |s: &str| s.parse::<Multiaddr>().unwrap();
+        let mut hosts = HashSet::new();
+        assert!(admit_host(&mut hosts, &ma("/ip4/1.2.3.4/tcp/443/tls/ws")));
+        assert!(!admit_host(&mut hosts, &ma("/ip4/1.2.3.4/tcp/1634/tls/ws")));
+        assert!(admit_host(&mut hosts, &ma("/ip4/5.6.7.8/tcp/443/tls/ws")));
+        assert!(admit_host(&mut hosts, &ma("/dns4/example.org/tcp/443/wss")));
+        assert!(admit_host(&mut hosts, &ma("/dns4/example.org/tcp/443/wss")));
     }
 }
 
