@@ -16,7 +16,7 @@
 
 import {
   DAEMON_REFRESH_SECS, DEFAULT_BOOTSTRAP, DISCOVER_WAIT_SECS, DOH_URL,
-  FETCH_DEADLINE_MS, FETCH_RETRIES, HOVERFLY_JS, IDB_CHUNKS_DB, IDB_FEED_HINTS_KEY, IDB_NAME, IDB_NODEKEY_KEY,
+  FETCH_DEADLINE_MS, FETCH_RETRIES, HOVERFLY_JS, IDB_CHUNKS_DB, IDB_FEED_HINTS_KEY, IDB_NAME, IDB_NODEKEY_KEY, MIN_SEED_PEERS,
   IDB_NONCE_KEY, IDB_PEERS_KEY, IDB_STORE, NETWORK_ID, PEERS_SEED_URL, SEED_REFRESH_SECS,
   PREWARM_SESSIONS, STATUS_POLL_SECS
 } from '../shared/config.ts'
@@ -33,6 +33,9 @@ interface ManifestFetch {
    *  is mutable (feed head moves forward), so the gateway must not cache it as
    *  immutable. */
   readonly feedResolved: boolean
+  /** Hex of the immutable manifest root the path was served from (the
+   *  reference itself, or the feed's head at fetch time). */
+  readonly resolvedRoot: string
 }
 interface HoverflyClient {
   /** Launch the daemon: eager initial discovery + warm-pool fill, plus a
@@ -40,7 +43,10 @@ interface HoverflyClient {
    *  tops the warm retrieval-session pool back up to `warmPool` while
    *  connections are quiet. Resolves with the peer count after the initial
    *  round. Idempotent. */
-  start: (bootstrap: string, intervalSecs: number, waitSecs: number, warmPool: number) => Promise<number>
+  start: (bootstrap: string, intervalSecs: number, waitSecs: number, warmPool: number, skipPrewarm?: boolean, eagerDiscovery?: boolean) => Promise<number>
+  /** Resolve a reference to the immutable manifest root it points at now:
+   *  the reference itself, or a feed's current head. */
+  resolveRoot: (refHex: string, maxRetries: number) => Promise<{ root: string, feedResolved: boolean }>
   /** Enable the persistent IndexedDB chunk cache (L2). Retrieved chunks are
    *  written back and reused across fetches/sessions. */
   enableChunkStore: (dbName: string) => Promise<void>
@@ -329,19 +335,19 @@ async function warm (): Promise<void> {
       if (hints != null) { c.loadFeedHints(hints); console.log('[daemon] feed hints restored') }
     } catch (e) { console.warn('[daemon] loadFeedHints failed:', e) }
 
-    // Start the daemon: one eager discovery round + the maintenance loop. The
-    // eager round dials peers on the shared swarm; on the browser's single
-    // ws+yamux connection driver, a discovery round running CONCURRENTLY with a
-    // retrieval resets the in-flight retrieval substream (observed as
-    // `retrieval: unexpected end of file` / `ConnectionReset: Canceled`). So we
-    // AWAIT the eager round here — restoring "discover, then fetch" ordering —
-    // before marking ready and admitting fetches. The maintenance loop then
-    // only re-discovers every DAEMON_REFRESH_SECS (≥45s), leaving long quiet
-    // windows for retrieval. We bound the await with a timeout so a stalled
-    // bootnode dial can't wedge warm forever; start() keeps running in the
-    // background past the timeout (its loop is already spawned internally).
-    setPhase('eager discovery')
-    const startPromise = c.start(status.bootstrap, DAEMON_REFRESH_SECS, DISCOVER_WAIT_SECS, PREWARM_SESSIONS)
+    // Start the daemon. With a fresh seed the eager discovery round is
+    // skipped: mainnet has only a few dozen browser-dialable hosts and the
+    // seed already lists them, so a crawl adds nothing and used to hold the
+    // first fetch for its full wait (12 s on every cold start). `start()` then
+    // only warms the session pool and spawns the maintenance loop, which
+    // re-discovers later while no fetch is in flight. Readiness isn't awaited
+    // on any of that: the first fetch opens its own sessions and simply finds
+    // the warm-up's connections in the same pool as they come up. A thin
+    // store (seed unavailable) keeps the old behaviour: discover first, bounded
+    // so a stalled bootnode dial can't wedge warm forever.
+    const eagerDiscovery = status.dialable < MIN_SEED_PEERS
+    setPhase(eagerDiscovery ? 'eager discovery (thin seed)' : 'warming sessions')
+    const startPromise = c.start(status.bootstrap, DAEMON_REFRESH_SECS, DISCOVER_WAIT_SECS, PREWARM_SESSIONS, false, eagerDiscovery)
       .then(async (count) => {
         refreshCounts()
         await refreshConnected()
@@ -350,12 +356,14 @@ async function warm (): Promise<void> {
         broadcastStatus()
       })
       .catch((e) => { console.warn('[daemon] start() failed:', errMsg(e)) })
-    try {
-      await Promise.race([
-        startPromise,
-        new Promise<void>((resolve) => setTimeout(resolve, (DISCOVER_WAIT_SECS + 4) * 1000))
-      ])
-    } catch { /* timeout: proceed; start() continues in background */ }
+    if (eagerDiscovery) {
+      try {
+        await Promise.race([
+          startPromise,
+          new Promise<void>((resolve) => setTimeout(resolve, (DISCOVER_WAIT_SECS + 4) * 1000))
+        ])
+      } catch { /* timeout: proceed; start() continues in background */ }
+    }
     refreshCounts()
     await refreshConnected()
 
@@ -467,10 +475,83 @@ function guessType (path: string): string {
   return MIME[ext] ?? 'application/octet-stream'
 }
 
-interface FetchResult { httpStatus: number, contentType?: string, body?: ArrayBuffer, error?: string, mutable?: boolean }
+interface FetchResult { httpStatus: number, contentType?: string, body?: ArrayBuffer, error?: string, mutable?: boolean, resolvedRoot?: string }
 
-async function handleFetchPath (refHex: string, rawPath: string): Promise<FetchResult> {
+// ---------------- per-site load progress ----------------
+// The daemon is shared by every content origin, so progress is tracked per
+// owning reference and published through `phase`/`phaseRef`: a shell shows
+// only the entry tagged with its own reference. A burst of parallel asset
+// requests therefore reads "loading 12 files · 3 done" instead of the name of
+// whichever file happened to finish last.
+interface LoadProgress { inflight: number, done: number, failed: number, idleSince: number }
+const loads = new Map<string, LoadProgress>()
+/** A new burst after this much idle time starts the counters over. */
+const LOAD_BURST_GAP_MS = 5_000
+
+function loadBegan (ownerRef: string): void {
+  let l = loads.get(ownerRef)
+  if (l == null || (l.inflight === 0 && Date.now() - l.idleSince > LOAD_BURST_GAP_MS)) {
+    l = { inflight: 0, done: 0, failed: 0, idleSince: 0 }
+    loads.set(ownerRef, l)
+  }
+  l.inflight++
+  publishLoad(ownerRef, l)
+}
+
+function loadEnded (ownerRef: string, ok: boolean): void {
+  const l = loads.get(ownerRef)
+  if (l == null) return
+  l.inflight = Math.max(0, l.inflight - 1)
+  if (ok) l.done++; else l.failed++
+  if (l.inflight === 0) l.idleSince = Date.now()
+  publishLoad(ownerRef, l)
+}
+
+function publishLoad (ownerRef: string, l: LoadProgress): void {
+  const files = l.inflight + l.done + l.failed
+  setPhase('loading ' + String(files) + (files === 1 ? ' file' : ' files') +
+    ' · ' + String(l.done) + ' done' +
+    (l.failed > 0 ? ' · ' + String(l.failed) + ' failed' : '') +
+    ' · ' + String(status.connected) + '/' + String(status.dialable) + ' nodes', ownerRef)
+}
+
+/** Resolve a reference to the immutable root it points at now (see
+ *  `HoverflyClient.resolveRoot`). Bounded like a fetch so a hung feed lookup
+ *  surfaces as an error instead of a stuck request. */
+async function handleResolveRoot (refHex: string): Promise<{ ok: boolean, root?: string, feedResolved?: boolean, error?: string }> {
+  try {
+    await Promise.race([
+      ensureWarm(),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('daemon warm timed out')), 30_000))
+    ])
+  } catch (e) {
+    return { ok: false, error: status.lastError ?? errMsg(e) }
+  }
+  const c = client
+  if (c == null) return { ok: false, error: status.lastError ?? 'daemon not ready' }
+  try {
+    const r = await withFetchTimeout(c.resolveRoot(refHex, FETCH_RETRIES), FETCH_TIMEOUT_MS, 'resolve ' + refHex.slice(0, 12))
+    if (r.feedResolved) persistFeedHints()
+    return { ok: true, root: r.root, feedResolved: r.feedResolved }
+  } catch (e) {
+    return { ok: false, error: errMsg(e) }
+  }
+}
+
+async function handleFetchPath (refHex: string, rawPath: string, ownerRef: string = refHex): Promise<FetchResult> {
   console.log('[daemon] fetchPath:', refHex.slice(0, 12), 'path=', rawPath, '(await warm)')
+  loadBegan(ownerRef)
+  try {
+    const r = await fetchPathInner(refHex, rawPath, ownerRef)
+    loadEnded(ownerRef, r.httpStatus < 400)
+    return r
+  } catch (e) {
+    loadEnded(ownerRef, false)
+    throw e
+  }
+}
+
+async function fetchPathInner (refHex: string, rawPath: string, ownerRef: string): Promise<FetchResult> {
   // One deadline across every attempt below, so the candidates plus the
   // single-file fallback can't outlast the SW's event budget between them.
   const deadline = Date.now() + FETCH_DEADLINE_MS
@@ -538,21 +619,19 @@ async function handleFetchPath (refHex: string, rawPath: string): Promise<FetchR
       // reuses the warm session pool. Report warm/connected over dialable as a
       // bare ratio so the phase is honest and compact: "fetching index.html ·
       // 24/209 nodes" (warm sessions / dialable candidates).
-      setPhase('fetching ' + (candidate || '(root)') +
-        ' · ' + status.connected + '/' + status.dialable + ' nodes…', refHex)
       // Bound each manifest fetch: if a wss:// dial hangs without timing out
       // inside the wasm, surface it as a timeout error instead of leaving the
       // SW request pending forever.
       const r = await bounded(() => c.fetchManifestPath(refHex, candidate, FETCH_RETRIES), candidate)
       const bytes = r.bytes.slice()
-      setPhase('got ' + candidate + ' (' + bytes.length + ' bytes, L2 hits ' + c.chunkStoreHits() + ')', refHex)
+      console.log('[daemon] got', candidate || '(root)', bytes.length, 'bytes, L2 hits', c.chunkStoreHits())
       // A feed-resolved fetch may have advanced a feed's cached head index;
       // persist hints so the next session resolves it fast (best effort, off
       // the hot path).
       if (r.feedResolved) persistFeedHints()
-      return { httpStatus: 200, contentType: r.contentType ?? guessType(candidate), body: bytes.buffer, mutable: r.feedResolved }
+      return { httpStatus: 200, contentType: r.contentType ?? guessType(candidate), body: bytes.buffer, mutable: r.feedResolved, resolvedRoot: r.resolvedRoot }
     } catch (e) {
-      setPhase('fetch ' + candidate + ' failed: ' + errMsg(e), refHex)
+      setPhase('fetch ' + candidate + ' failed: ' + errMsg(e), ownerRef)
       lastErr = errMsg(e)
     }
   }
@@ -575,7 +654,7 @@ async function handleFetchPath (refHex: string, rawPath: string): Promise<FetchR
         const r = await bounded(() => c.fetchManifestPath(refHex, only.path, FETCH_RETRIES), only.path)
         const bytes = r.bytes.slice()
         setPhase('got ' + only.path + ' (' + bytes.length + ' bytes, single-file)', refHex)
-        return { httpStatus: 200, contentType: r.contentType ?? only.contentType ?? guessType(only.path), body: bytes.buffer, mutable: r.feedResolved }
+        return { httpStatus: 200, contentType: r.contentType ?? only.contentType ?? guessType(only.path), body: bytes.buffer, mutable: r.feedResolved, resolvedRoot: r.resolvedRoot }
       }
     } catch (e) {
       lastErr = errMsg(e)
@@ -632,10 +711,15 @@ function serveRpc (port: MessagePort): void {
           port.postMessage({ kind: 'discover', id: msg.id, ok: r.ok, status: { ...status }, error: r.error })
           break
         }
+        case 'resolveRoot': {
+          const r = await handleResolveRoot(msg.refHex)
+          port.postMessage({ kind: 'resolveRoot', id: msg.id, ...r })
+          break
+        }
         case 'fetchPath': {
-          const r = await handleFetchPath(msg.refHex, msg.path)
+          const r = await handleFetchPath(msg.refHex, msg.path, msg.ownerRef ?? msg.refHex)
           port.postMessage(
-            { kind: 'fetchPath', id: msg.id, ok: r.httpStatus < 400, httpStatus: r.httpStatus, contentType: r.contentType, body: r.body, error: r.error, mutable: r.mutable === true },
+            { kind: 'fetchPath', id: msg.id, ok: r.httpStatus < 400, httpStatus: r.httpStatus, contentType: r.contentType, body: r.body, error: r.error, mutable: r.mutable === true, resolvedRoot: r.resolvedRoot },
             r.body != null ? [r.body] : []
           )
           // A fetch is when retrieval sessions actually open, so the connected

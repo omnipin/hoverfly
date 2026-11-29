@@ -38,16 +38,22 @@ keeps peers and sessions warm for better stability** — is recreated here with 
 origin + script URL, so every gateway tab and every content subdomain's broker
 iframe connects to the **same instance**: one hoverfly node, one warm
 `PeerStore`, one warm retrieval cache (session pool + peer scoreboard) shared
-across all sites. The first request pays discovery; every later one reuses live
-forwarders.
+across all sites. The first request opens its own sessions; every later one
+reuses live forwarders.
 
-The daemon calls `start()` on the wasm client, which runs one eager discovery
-round, opens a warm pool of retrieval sessions, and then keeps both topped up
-in the background — but only while no fetch is in flight, since dialing on the
-browser's single ws+yamux connection driver resets in-flight retrieval
-substreams. Requests go through `fetchManifestPath(root, path, retries)`, which
-resolves `path` through the mantaray manifest (and through a feed, for mutable
-sites) and returns `{ bytes, contentType, feedResolved }`.
+The daemon loads the peer seed and is ready at once; it calls `start()` on the
+wasm client with the eager discovery round skipped (the seed already lists
+mainnet's few dozen browser-dialable hosts, and a crawl before the first fetch
+only delayed it). `start()` opens a warm pool of retrieval sessions alongside
+the first fetch and then keeps peers and pool topped up in the background —
+discovery only while no fetch is in flight, since dialing on the browser's
+single ws+yamux connection driver resets in-flight retrieval substreams. A
+thin seed (CDN unreachable, `MIN_SEED_PEERS` not met) falls back to the
+discover-then-ready order. Requests go through `resolveRoot(ref, retries)`,
+which maps a reference to the immutable manifest root it points at now (a
+feed's current head), and `fetchManifestPath(root, path, retries)`, which
+resolves `path` through the mantaray manifest and returns `{ bytes,
+contentType, feedResolved, resolvedRoot }`.
 
 ## Running
 
@@ -129,10 +135,14 @@ WebSocket-capable bee you control (`/ip4/…/tcp/…/tls/sni/…/ws/p2p/…` or
    daemon, and **mints a second port for the SW**.
 3. The shell loads the real site in a full-viewport `<iframe>`.
 4. The iframe's document + subresource requests (`destination` ≠ `document`) are
-   intercepted by the SW, which calls `fetchPath(ref, path)` on the daemon and
-   returns a `Response` (Content-Type from manifest metadata; directories fall
-   back to `index.html`). Content-addressed responses are cached; responses
-   resolved through a feed are mutable and never cached.
+   intercepted by the SW, which resolves the reference to its current
+   immutable root (`resolveRoot`; one feed lookup is shared across a page
+   load's burst of requests, see `FEED_ROOT_REUSE_MS`), then calls
+   `fetchPath(root, path)` on the daemon and returns a `Response`
+   (Content-Type from manifest metadata; directories fall back to
+   `index.html`). Responses are cached keyed by that root, never by the feed:
+   a feed-backed site's unchanged files are cache hits on the next visit,
+   while a feed update (new root) misses and is fetched fresh.
 
 ## Cross-origin isolation
 

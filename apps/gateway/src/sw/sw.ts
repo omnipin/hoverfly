@@ -14,7 +14,7 @@
 //   - iframe navigation + subresources on this origin -> served as Swarm
 //     content via the daemon bridge.
 
-import { ASSET_PREFIX, CONTENT_CACHE, CONTENT_MARKER, EVENT_BUDGET_MS } from '../shared/config.ts'
+import { ASSET_PREFIX, CONTENT_CACHE, CONTENT_MARKER, EVENT_BUDGET_MS, FEED_ROOT_REUSE_MS } from '../shared/config.ts'
 import { DaemonRpc } from '../shared/protocol.ts'
 import { parseHost } from '../shared/parse-request.ts'
 import { cidToReference } from '../shared/swarm-cid.ts'
@@ -178,14 +178,6 @@ async function serveContent (req: Request): Promise<Response> {
 
   const path = safeDecode(url.pathname)
 
-  const cache = await caches.open(CONTENT_CACHE)
-  const cacheKey = new Request(`${url.origin}${url.pathname}`)
-  // A cache hit is ALWAYS safe to serve: we only ever store immutable,
-  // content-addressed responses below (feed-backed/mutable responses are never
-  // written to the cache). So a present entry can't be a stale feed head.
-  const cached = await cache.match(cacheKey)
-  if (cached != null) return cached
-
   let rpc: DaemonRpc
   try {
     // On a warm shell this resolves instantly (port already held) or within
@@ -197,6 +189,31 @@ async function serveContent (req: Request): Promise<Response> {
     return errorPage(504, 'Daemon bridge not connected', 'The gateway shell did not provide a daemon channel in time.')
   }
 
+  // Resolve the reference to the immutable root it points at now. A bare
+  // content-addressed reference is its own root; a feed (e.g. an ENS
+  // contenthash like swarm.eth) is re-resolved to its current head, reused
+  // only across one page load's burst of requests. The content cache is keyed
+  // by that root, never by the feed: a feed-backed site's unchanged files are
+  // cache hits on the next visit, while a feed update (new root) misses
+  // cleanly instead of pinning the visitor to an old head.
+  let root: string
+  let feed: boolean
+  try {
+    const remaining = Math.max(5_000, EVENT_BUDGET_MS - (Date.now() - started))
+    ;({ root, feed } = await withTimeout(resolveRoot(rpc, refHex), remaining))
+  } catch (e) {
+    console.error('[sw] resolveRoot error', e)
+    if (daemon === rpc) daemon = null
+    return errorPage(504, 'Could not resolve reference', (e as Error).message)
+  }
+
+  const cache = await caches.open(CONTENT_CACHE)
+  const cacheKey = new Request(`${url.origin}/__swarm__/${root}${url.pathname}`)
+  // A hit is always safe to serve: entries are keyed by the immutable root
+  // they were fetched from, so one can't be a stale feed head.
+  const cached = await cache.match(cacheKey)
+  if (cached != null) return cached
+
   let res
   try {
     // Bound the RPC so a lost/dropped daemon message can't hang the document
@@ -206,7 +223,9 @@ async function serveContent (req: Request): Promise<Response> {
     // of the event budget but no more, or Chrome kills the whole worker before
     // we can return an error page.
     const remaining = Math.max(5_000, EVENT_BUDGET_MS - (Date.now() - started))
-    res = await withTimeout(rpc.fetchPath(refHex, path), remaining)
+    // Look the path up in the resolved root directly (no second feed lookup);
+    // `refHex` only attributes progress to this origin's shell.
+    res = await withTimeout(rpc.fetchPath(root, path, refHex), remaining)
   } catch (e) {
     console.error('[sw] fetchPath RPC error', e)
     // The silence may mean the port is dead (daemon replaced/edge closed), not
@@ -223,22 +242,19 @@ async function serveContent (req: Request): Promise<Response> {
 
   const headers = new Headers()
   headers.set('content-type', res.contentType ?? 'application/octet-stream')
-  // Mutability depends on whether the reference resolved through a FEED
-  // manifest. A feed's reference (e.g. an ENS contenthash like swarm.eth) is
-  // stable, but the content it points at moves forward with each feed update —
-  // so it must NOT be cached as immutable, or a visitor would be pinned to the
-  // first feed head they ever fetched and never see updates (and mixed-version
-  // splits — cached HTML vs freshly-resolved assets from a newer head — surface
-  // as broken/unstyled pages). A bare content-addressed CID, by contrast, is
-  // fixed forever (new site = new CID = new origin).
-  if (res.mutable === true) {
-    // Revalidate every load; allow brief reuse but force a freshness check.
+  // What the BROWSER may cache under this URL. A feed's URL is stable while
+  // its content moves with each update, so the browser must revalidate it
+  // every load (our own cache above is keyed by root and handles reuse). A
+  // bare content-addressed CID is fixed forever (new site = new CID = new
+  // origin), so its URLs are immutable.
+  if (feed) {
     headers.set('cache-control', 'no-cache, max-age=0, must-revalidate')
   } else {
     headers.set('cache-control', 'public, max-age=31536000, immutable')
   }
   headers.set('x-swarm-reference', refHex)
-  if (res.mutable === true) headers.set('x-swarm-mutable', '1')
+  headers.set('x-swarm-root', root)
+  if (feed) headers.set('x-swarm-mutable', '1')
   headers.set('server', 'hoverfly-gateway')
   // The boot shell is crossOriginIsolated (COEP: require-corp) so the nested
   // daemon broker iframe → SharedWorker can use shared wasm memory. Per the
@@ -251,14 +267,33 @@ async function serveContent (req: Request): Promise<Response> {
   isolation(headers)
   const response = new Response(res.body, { status: 200, headers })
 
-  // Only persist immutable, content-addressed responses. Feed-backed (mutable)
-  // content is intentionally NOT cached: the daemon re-resolves the feed head
-  // on every fetch, so caching it would defeat updates and risk serving a stale
-  // head from the Cache API forever (the bug this guards against).
-  if (res.mutable !== true) {
-    void cache.put(cacheKey, response.clone()).catch(() => {})
-  }
+  // Keyed by immutable root, so this is safe for feed-backed content too.
+  void cache.put(cacheKey, response.clone()).catch(() => {})
   return response
+}
+
+// ---------------- reference → immutable root ----------------
+interface Resolved { root: string, feed: boolean, at: number }
+/** Per-reference resolution. Content-addressed references never change and
+ *  stay for the worker's lifetime; a feed's entry is reused for
+ *  FEED_ROOT_REUSE_MS (one page load's burst), then re-resolved. */
+const resolved = new Map<string, Resolved>()
+const resolving = new Map<string, Promise<Resolved>>()
+
+async function resolveRoot (rpc: DaemonRpc, refHex: string): Promise<Resolved> {
+  const have = resolved.get(refHex)
+  if (have != null && (!have.feed || Date.now() - have.at < FEED_ROOT_REUSE_MS)) return have
+  let p = resolving.get(refHex)
+  if (p == null) {
+    p = rpc.resolveRoot(refHex).then((r) => {
+      if (!r.ok || r.root == null) throw new Error(r.error ?? 'resolve failed')
+      const v: Resolved = { root: r.root, feed: r.feedResolved === true, at: Date.now() }
+      resolved.set(refHex, v)
+      return v
+    }).finally(() => { resolving.delete(refHex) })
+    resolving.set(refHex, p)
+  }
+  return p
 }
 
 function safeDecode (pathname: string): string {
