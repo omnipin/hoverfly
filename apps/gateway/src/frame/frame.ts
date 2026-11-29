@@ -8,7 +8,7 @@
 // daemon directly over the transferred port; this frame is out of the hot path.
 
 import { ATTACH } from '../shared/protocol.ts'
-import { DAEMON_WORKER_NAME, DAEMON_WORKER_SCRIPT } from '../shared/config.ts'
+import { DAEMON_WORKER_NAME, DAEMON_WORKER_SCRIPT, GW_VERSION } from '../shared/config.ts'
 
 // Surface any frame error to the embedder (its console is hard to capture).
 const report = (tag: string, detail: unknown): void => {
@@ -19,7 +19,12 @@ window.addEventListener('unhandledrejection', (e) => report('rejection', (e as P
 
 let worker: SharedWorker
 try {
-  worker = new SharedWorker(DAEMON_WORKER_SCRIPT, { type: 'module', name: DAEMON_WORKER_NAME })
+  // The worker key (URL + name) carries the build version, so a page served
+  // by a new deploy starts a daemon running the new code instead of joining
+  // one left over from the previous build; the old daemon exits once its
+  // last tab closes. Without this, a new service worker could talk to an old
+  // daemon that doesn't know its requests.
+  worker = new SharedWorker(`${DAEMON_WORKER_SCRIPT}?v=${GW_VERSION}`, { type: 'module', name: `${DAEMON_WORKER_NAME}-${GW_VERSION}` })
   worker.port.start()
   worker.onerror = (e) => console.error('[frame] shared worker error', e)
   console.log('[frame] SharedWorker created')

@@ -731,6 +731,11 @@ function serveRpc (port: MessagePort): void {
           break
         }
         default:
+          // Answer, so a caller built against a newer protocol fails fast
+          // instead of waiting out its request timeout against silence.
+          if (typeof msg?.id === 'number') {
+            port.postMessage({ kind: msg?.kind, id: msg.id, ok: false, error: 'unknown request kind: ' + String(msg?.kind) })
+          }
           break
       }
     } catch (err) {

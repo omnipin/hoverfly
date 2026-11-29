@@ -41,22 +41,17 @@ export const GW_VERSION: string =
 
 /**
  * Daemon SharedWorker script URL + name. A SharedWorker is keyed by
- * (origin, script URL, name), so these are kept STABLE (no per-deploy version
- * tag) — every tab and every content-subdomain broker iframe joins the exact
- * same single instance, instead of a new deploy spawning a parallel worker that
- * coexists with the old one until every stale client closes (which left several
- * daemons running at once, each holding its own wss connections).
- *
- * The previous version tag existed to dodge a "wedged stale daemon" after a wasm
- * change; that's handled instead by the daemon's own self-healing (the
- * maintenance loop re-discovers and re-warms continuously) and by clients
- * fetching `daemon.js` fresh on a cold start. The cost of a stable key — a
- * just-deployed tab can rejoin an already-running older worker — is acceptable:
- * one warm daemon beats N stale ones, and the next time every tab is closed the
- * worker dies and the new code loads.
+ * (origin, script URL, name); the broker frame appends `GW_VERSION` to both,
+ * so a page served by a new deploy starts a daemon running the new code
+ * instead of joining the one the browser kept alive from the previous build.
+ * That matters because the service worker and the daemon must agree on the
+ * RPC protocol: a new SW against an old daemon hung every request. The cost
+ * is a short overlap after a deploy (old daemon until its last tab closes,
+ * new daemon alongside it, each with its own wss connections), which is
+ * acceptable: it ends on its own, where a stale daemon did not.
  */
 export const DAEMON_WORKER_SCRIPT = `${ASSET_PREFIX}daemon.js`
-/** Matching SharedWorker `name` (also part of the worker key). Stable. */
+/** Matching SharedWorker `name` prefix (also part of the worker key). */
 export const DAEMON_WORKER_NAME = 'hoverfly-daemon'
 export const DAEMON_FRAME_PATH = `${ASSET_PREFIX}daemon-frame.html`
 /** wasm-bindgen `--target web` entry, vendored from the repo's pkg/. */
