@@ -509,8 +509,7 @@ function loadEnded (ownerRef: string, ok: boolean): void {
 
 function publishLoad (ownerRef: string, l: LoadProgress): void {
   const files = l.inflight + l.done + l.failed
-  setPhase('loading ' + String(files) + (files === 1 ? ' file' : ' files') +
-    ' · ' + String(l.done) + ' done' +
+  setPhase('loading ' + String(l.done) + '/' + String(files) + (files === 1 ? ' file' : ' files') +
     (l.failed > 0 ? ' · ' + String(l.failed) + ' failed' : '') +
     ' · ' + String(status.connected) + '/' + String(status.dialable) + ' nodes', ownerRef)
 }

@@ -245,6 +245,9 @@ pub struct NetworkedStore<'a> {
     /// store the source of truth for both consumers — [`ChunkGet`] parses on
     /// demand, [`crate::erasure::WireGet`] takes the bytes as-is.
     cache: std::sync::Arc<std::sync::Mutex<HashMap<ChunkAddress, std::sync::Arc<Vec<u8>>>>>,
+    /// Set when `cache` is a [`RetrievalCache`]'s shared map: concurrent
+    /// fetches of one address across requests are collapsed into one.
+    inflight: Option<InflightMap>,
     /// Per-peer `PeerSession` cache shared across all of the joiner's
     /// concurrent chunk fetches for a single `fetch_bytes_ex` call.
     /// Without this, every chunk-level call to `Transport::fetch_chunk`
@@ -328,19 +331,49 @@ const PEER_SCORE_MIN: i32 = -3;
 /// scores carry over between downloads — the first request pays discovery,
 /// every later one reuses the live forwarders. Cheap to clone (Arc bumps).
 ///
-/// Note: only the session cache and the scoreboard are shared. The chunk
-/// *content* cache is deliberately left per-fetch so a daemon's memory
-/// doesn't grow without bound across unrelated downloads.
+/// The chunk *content* cache is shared too, bounded by
+/// [`SHARED_CHUNK_CACHE_MAX`]: a page load's parallel file requests all walk
+/// the same manifest nodes, and without sharing each request fetched them
+/// from the network on its own. Concurrent requests for one address are
+/// also collapsed into a single fetch (`inflight`).
 #[derive(Clone, Default)]
 pub struct RetrievalCache {
     sessions: std::sync::Arc<tokio::sync::Mutex<HashMap<String, CachedSession>>>,
     peer_scores: std::sync::Arc<std::sync::Mutex<HashMap<String, i32>>>,
+    /// Wire bytes of every chunk fetched through this cache.
+    chunks: std::sync::Arc<std::sync::Mutex<HashMap<ChunkAddress, std::sync::Arc<Vec<u8>>>>>,
+    /// One lock per address with a fetch in progress; later requests for the
+    /// same address wait on it and then find the chunk in `chunks`.
+    inflight: InflightMap,
     /// Last resolved sequence index per feed (key = owner||topic hex). A feed's
     /// head only ever moves forward, so the previous resolution is a strong
     /// hint: the next lookup starts a short forward gallop from here instead of
     /// a full cold search. Steady-state (a daemon re-serving the same feed-
     /// backed site) this turns resolution into ~1 fast round.
     feed_index: std::sync::Arc<std::sync::Mutex<HashMap<String, u64>>>,
+}
+
+type InflightMap =
+    std::sync::Arc<std::sync::Mutex<HashMap<ChunkAddress, std::sync::Arc<tokio::sync::Mutex<()>>>>>;
+
+/// Entries kept in a shared chunk cache before it is cleared wholesale: at
+/// most 4 KiB each, so about 64 MiB. Clearing is crude but keeps a long-lived
+/// daemon's memory bounded without an eviction order to maintain on the hot
+/// path.
+const SHARED_CHUNK_CACHE_MAX: usize = 16_384;
+
+/// Holds the per-address in-flight lock for one fetch and drops the map
+/// entry when the fetch ends, whichever way it ends.
+struct Flight {
+    map: InflightMap,
+    address: ChunkAddress,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.map.lock().unwrap().remove(&self.address);
+    }
 }
 
 impl RetrievalCache {
@@ -501,6 +534,7 @@ impl<'a> NetworkedStore<'a> {
             max_retries,
             concurrency: 1,
             cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            inflight: None,
             sessions: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             peer_scores: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
@@ -520,6 +554,7 @@ impl<'a> NetworkedStore<'a> {
             max_retries,
             concurrency,
             cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            inflight: None,
             sessions: std::sync::Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             peer_scores: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
@@ -542,7 +577,8 @@ impl<'a> NetworkedStore<'a> {
             peers,
             max_retries,
             concurrency,
-            cache: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            cache: cache.chunks.clone(),
+            inflight: Some(cache.inflight.clone()),
             sessions: cache.sessions.clone(),
             peer_scores: cache.peer_scores.clone(),
         }
@@ -582,6 +618,16 @@ impl<'a> NetworkedStore<'a> {
 }
 
 impl<'a> NetworkedStore<'a> {
+    /// Put a fetched chunk in the in-memory cache, clearing it first once it
+    /// holds [`SHARED_CHUNK_CACHE_MAX`] entries.
+    fn remember(&self, address: ChunkAddress, wire: std::sync::Arc<Vec<u8>>) {
+        let mut cache = self.cache.lock().unwrap();
+        if cache.len() >= SHARED_CHUNK_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(address, wire);
+    }
+
     /// Record that a peer answered at the protocol level this fetch (delivery
     /// or "no peer found"). Bumps its score toward [`PEER_SCORE_MAX`] so it
     /// sorts ahead of unknown/dead peers for every later chunk. A peer
@@ -647,6 +693,30 @@ impl<'a> NetworkedStore<'a> {
             return Ok(c);
         }
 
+        // One fetch per address at a time across the requests sharing this
+        // cache: a later request for a chunk already on its way waits here,
+        // then finds it in the cache. Held until this function returns.
+        let _flight = match &self.inflight {
+            Some(map) => {
+                let lock = map
+                    .lock()
+                    .unwrap()
+                    .entry(address)
+                    .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                    .clone();
+                let guard = lock.lock_owned().await;
+                if let Some(c) = self.cache.lock().unwrap().get(&address).cloned() {
+                    return Ok(c);
+                }
+                Some(Flight {
+                    map: map.clone(),
+                    address,
+                    _guard: guard,
+                })
+            }
+            None => None,
+        };
+
         // L2 hit: persistent IndexedDB chunk cache (browser only). Chunks are
         // immutable + content-addressed, so a stored copy is reusable across
         // fetches and sessions. Re-verify the BMT address on read-back so a
@@ -673,7 +743,7 @@ impl<'a> NetworkedStore<'a> {
             if let Some(wire) = maybe_wire {
                 if validate_delivery(&wire, &address) {
                     let wire = std::sync::Arc::new(wire);
-                    self.cache.lock().unwrap().insert(address, wire.clone());
+                    self.remember(address, wire.clone());
                     crate::idb_chunk_store::note_hit();
                     return Ok(wire);
                 }
@@ -976,7 +1046,7 @@ impl<'a> NetworkedStore<'a> {
             match outcome {
                 AttemptOutcome::Got(wire) => {
                     let wire = std::sync::Arc::new(wire);
-                    self.cache.lock().unwrap().insert(address, wire.clone());
+                    self.remember(address, wire.clone());
                     // Write-back to the persistent L2 (browser). Fire-and-forget
                     // so the IndexedDB write never blocks retrieval — the chunk
                     // is already in L1 for this session. `get_store()` is awaited
