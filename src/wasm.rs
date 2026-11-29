@@ -18,13 +18,15 @@ use wasm_bindgen::prelude::*;
 
 use crate::DEFAULT_DOH_URL;
 use crate::client::{
-    RetrievalCache, UploadFile, UploadStreamer, fetch_bytes_cached_ex, list_manifest_ex,
-    upload_bytes_ex, upload_collection, upload_file_with_manifest_ex,
+    NetworkedStore, RetrievalCache, SessionPool, StampedChunk, UploadFile, UploadStreamer,
+    fetch_bytes_cached_ex, list_manifest_ex, push_chunks_with_pool, upload_bytes_ex,
+    upload_collection, upload_file_with_manifest_ex,
 };
 use crate::doh::Doh;
 use crate::peers::PeerStore;
 use crate::signer::SwarmSigner;
 use crate::transport::{Transport, TransportConfig};
+use nectar_primitives::chunk::ChunkAddress;
 
 /// Per-chunk peer racing for browser fetches. This is the width of the race for
 /// a SINGLE chunk — useful while cold (discover a fast forwarder), but wasteful
@@ -71,6 +73,17 @@ const DEFAULT_WARM_POOL: usize = 0;
 ///   like the VPS. 48 is the empirical sweet spot: enough live forwarders to
 ///   keep `eligible > 0` for the whole upload without saturating the driver.
 const UPLOAD_POOL: usize = 48;
+
+/// Session-pool target for [`HoverflyClient::push_chunk`]. A caller that
+/// stamps its own chunks pushes them one call at a time, so the pool lives on
+/// the client and is reused across calls; it is (re)filled to this size only
+/// when it has decayed below [`PUSH_CHUNK_POOL_MIN`], so a steady stream of
+/// single-chunk pushes doesn't pay a dial parade per chunk. Smaller than
+/// [`UPLOAD_POOL`] because one chunk in flight can't use 48 forwarders.
+const PUSH_CHUNK_POOL: usize = 16;
+/// Live-session floor below which `pushChunk` tops the pool back up before
+/// pushing.
+const PUSH_CHUNK_POOL_MIN: usize = 4;
 
 /// How many maintenance ticks between background re-discovery rounds in the
 /// browser daemon. Discovery is a one-shot path (throwaway swarm per peer — see
@@ -170,6 +183,10 @@ pub struct HoverflyClient {
     /// staged bar into a real per-chunk one. Reset at the start of each upload.
     upload_done: Arc<std::sync::atomic::AtomicUsize>,
     upload_total: Arc<std::sync::atomic::AtomicUsize>,
+    /// Warm push sessions reused across [`Self::push_chunk`] calls. Starts
+    /// empty and is filled lazily on the first push (see [`PUSH_CHUNK_POOL`]).
+    /// The whole-object upload paths build their own pool per call.
+    push_pool: SessionPool,
 }
 
 /// RAII guard: increments the shared in-flight fetch counter on creation and
@@ -251,6 +268,7 @@ impl HoverflyClient {
             inflight_fetches: Rc::new(Cell::new(0)),
             upload_done: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             upload_total: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            push_pool: SessionPool::new(),
         })
     }
 
@@ -587,6 +605,105 @@ impl HoverflyClient {
         .await
         .map_err(into_js_err)?;
         Ok(Uint8Array::from(bytes.as_slice()))
+    }
+
+    /// Fetch **one chunk** and return its validated wire bytes, exactly as
+    /// retrieval delivers them: `span ‖ payload` for a content-addressed
+    /// chunk, `id ‖ signature ‖ span ‖ payload` for a single-owner chunk. No
+    /// joining, no manifest, no feed resolution — this is the building block
+    /// for callers that run their own splitter/joiner, encryption, SOCs or
+    /// feeds on top of hoverfly's networking. The bytes are only returned if
+    /// they authentically belong at `address_hex` (BMT hash for a CAC, owner
+    /// recovery for a SOC), so the caller need not re-verify.
+    ///
+    /// Uses the same per-peer session cache and peer scoreboard as `fetch`,
+    /// so warm forwarders carry over between calls.
+    ///
+    /// Rejects with a JS `Error` whose `name` (and `code` property) is
+    /// `"NotFound"` when the peers that answered reported the chunk as absent
+    /// ("no peer found" / "not found"), and `"FetchFailed"` otherwise
+    /// (timeouts, dial failures, no peers). As with bee, "not found" is what
+    /// the network *said*, not proof the chunk doesn't exist anywhere; a
+    /// freshly pushed chunk can be reported absent for a while.
+    #[wasm_bindgen(js_name = "fetchChunk")]
+    pub async fn fetch_chunk(
+        &self,
+        address_hex: String,
+        max_retries: usize,
+    ) -> Result<Uint8Array, JsValue> {
+        use crate::erasure::WireGet as _;
+        let _guard = FetchGuard::new(&self.inflight_fetches);
+        let address = ChunkAddress::new(
+            parse_addr32(&address_hex).map_err(|m| chunk_error("FetchFailed", &m))?,
+        );
+        let peers = self.peers.borrow().clone();
+        let store = NetworkedStore::with_cache(
+            &self.transport,
+            &peers,
+            max_retries,
+            FETCH_CONCURRENCY,
+            &self.cache,
+        );
+        let wire = store.get_wire(&address).await.map_err(fetch_chunk_error)?;
+        Ok(Uint8Array::from(wire.as_slice()))
+    }
+
+    /// Push **one pre-stamped chunk** into the swarm. Hoverfly does no
+    /// stamping here: `stamp` is the caller's 113-byte bee wire stamp
+    /// (`batch id ‖ index ‖ timestamp ‖ signature`), so an application that
+    /// coordinates stamp slots itself (e.g. one batch shared across several
+    /// devices) keeps full control of them. `data` is the chunk's wire bytes
+    /// in the same shape `fetchChunk` returns; both content-addressed and
+    /// single-owner chunks (feed updates) are accepted.
+    ///
+    /// Before anything goes on the wire the chunk is checked to hash to
+    /// `address_hex` and the stamp to be a well-formed signature over it
+    /// (signature shape + owner recovery only — batch ownership is not
+    /// verified on-chain; a bad batch surfaces as a peer error receipt).
+    ///
+    /// Pushes go through a warm session pool held by this client and reused
+    /// across calls; the first push fills it. Resolves once a storer's receipt
+    /// comes back; rejects if no peer in the pool accepted the chunk within
+    /// `max_retries` attempts.
+    #[wasm_bindgen(js_name = "pushChunk")]
+    pub async fn push_chunk(
+        &self,
+        address_hex: String,
+        data: Uint8Array,
+        stamp: Uint8Array,
+        max_retries: usize,
+    ) -> Result<(), JsError> {
+        let addr = parse_addr32(&address_hex).map_err(|m| JsError::new(&m))?;
+        let wire = data.to_vec();
+        let stamp = stamp.to_vec();
+        if !crate::client::chunk_matches_address(&wire, &addr) {
+            return Err(JsError::new(
+                "chunk data does not belong at `address` (neither a content-addressed nor a single-owner chunk)",
+            ));
+        }
+        crate::stamp::validate(&addr, &stamp).map_err(into_js_err)?;
+
+        let peers = self.peers.borrow().clone();
+        self.push_pool.prune_dead();
+        if self.push_pool.len() < PUSH_CHUNK_POOL_MIN {
+            self.push_pool
+                .top_up(&self.transport, &peers, PUSH_CHUNK_POOL)
+                .await;
+        }
+        if self.push_pool.is_empty() {
+            return Err(JsError::new("no reachable ws peers to push to"));
+        }
+        push_chunks_with_pool(
+            &self.transport,
+            &self.push_pool,
+            &peers,
+            vec![StampedChunk { addr, wire, stamp }],
+            max_retries,
+            true,
+            None,
+        )
+        .await
+        .map_err(into_js_err)
     }
 
     /// Resolve `path` through the mantaray manifest rooted at `root_hex` and
@@ -1429,6 +1546,45 @@ impl UploadSession {
 
 fn into_js_err<E: core::fmt::Display>(e: E) -> JsError {
     JsError::new(&e.to_string())
+}
+
+/// Decode a 32-byte chunk address from hex (with or without `0x`).
+fn parse_addr32(hex_str: &str) -> Result<[u8; 32], String> {
+    let bytes = hex::decode(hex_str.trim_start_matches("0x")).map_err(|e| e.to_string())?;
+    let arr: [u8; 32] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| format!("expected a 32-byte address, got {} bytes", bytes.len()))?;
+    Ok(arr)
+}
+
+/// Build a JS `Error` with a machine-readable `name` (also mirrored on a
+/// `code` property, for callers that match on that instead).
+fn chunk_error(name: &str, msg: &str) -> JsValue {
+    let err = js_sys::Error::new(msg);
+    err.set_name(name);
+    // `Error` is a plain object; a failed `Reflect::set` only means the
+    // property is missing, `name` still carries the classification.
+    let _ = Reflect::set(&err, &JsValue::from_str("code"), &JsValue::from_str(name));
+    err.into()
+}
+
+/// Classify a single-chunk retrieval failure for [`HoverflyClient::fetch_chunk`].
+///
+/// The retrieval loop reports the *last* peer error; peers that answered at the
+/// protocol level say "no peer found" / "storage: not found" when nobody in the
+/// chunk's neighbourhood has it, which is the signal a feed/roster probe needs
+/// (`feed.rs` keys off the same strings). Everything else — timeouts, dial
+/// failures, an empty peer list — is a plain `FetchFailed`.
+fn fetch_chunk_error<E: core::fmt::Display>(e: E) -> JsValue {
+    let msg = e.to_string();
+    let lower = msg.to_lowercase();
+    let name = if lower.contains("not found") || lower.contains("no peer found") {
+        "NotFound"
+    } else {
+        "FetchFailed"
+    };
+    chunk_error(name, &msg)
 }
 
 /// Run one discovery round against `bootstrap` and merge the freshly-found

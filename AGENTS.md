@@ -498,7 +498,11 @@ near-unused (one `block_on` in `src/protocols/pushsync.rs`). Verify changes by:
   (cached v15), eth-address recovery. See "Bee 2.8.0 protocol support".
 - `src/wasm.rs` — `wasm-bindgen` façade (`HoverflyClient`): `start`/`stop`,
   peer load/merge/export, `prewarmSessions`, `enableChunkStore`,
-  `discover`/`fetch`/`fetchManifestPath`/`listManifest`,
+  `discover`/`fetch`/`fetchManifestPath`/`listManifest`, chunk-level
+  `fetchChunk` (validated wire bytes, CAC or SOC; rejects with
+  `name`/`code` = `NotFound` vs `FetchFailed`) and pre-stamped `pushChunk`
+  (caller's 113-byte stamp, through a lazily filled per-client
+  `SessionPool`; see issue #61),
   `upload`/`uploadFile`/`uploadCollection` (+ streaming `begin_upload` /
   `begin_collection` for the pusher path), upload progress/diagnostics, and
   feed-hint import/export. WASM-only.
