@@ -1,8 +1,8 @@
 name: ci
 
-# Fast sanity checks on every push and PR. Builds the workspace,
-# runs the test suite, and verifies the committed `src/proto/`
-# bindings still match `proto/*.proto`.
+# Fast sanity checks on every push and PR: builds the workspace and
+# runs the test suite. The proto drift check lives in proto.yml and
+# only runs when its inputs change.
 
 on:
   push:
@@ -23,11 +23,6 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt
           rustup default stable
 
-      - name: Install protoc (for regen drift check)
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
-
       - uses: Swatinem/rust-cache@v2.9.1
         with:
           shared-key: ci
@@ -40,12 +35,3 @@ jobs:
 
       - name: cargo test
         run: cargo test --lib
-
-      - name: Proto regen drift
-        # If proto/*.proto and src/proto/*.rs are out of sync, fail.
-        run: |
-          ./scripts/regen-protos.sh
-          if ! git diff --exit-code src/proto/; then
-            echo "::error::src/proto/ is out of date — run scripts/regen-protos.sh and commit"
-            exit 1
-          fi

@@ -68,12 +68,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install protoc
-        # nectar-primitives / prost-build invoke `protoc` from build scripts.
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
-
       # Two-tier cache: Swatinem/rust-cache for Cargo paths + target/,
       # plus a direct cache of the built binary keyed on every source
       # input (works around actions/checkout rewriting mtimes and

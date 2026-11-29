@@ -66,12 +66,6 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Install protoc
-        # nectar-primitives / prost-build invoke `protoc` from build scripts.
-        run: |
-          sudo apt-get update -y
-          sudo apt-get install -y --no-install-recommends protobuf-compiler
-
       # Shares cache key with `bench.yml` so a single build is reused
       # across both workflows.
       - name: Cache Rust build artifacts
