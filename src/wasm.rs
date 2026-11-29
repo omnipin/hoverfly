@@ -1393,8 +1393,26 @@ async fn merge_discovered(
         Ok(found) => {
             let n = found.len();
             let mut store = peers.borrow_mut();
+            // One overlay per IPv4 host, like the cold-start seed. Mainnet's
+            // `/wss` peers sit behind a few dozen hosts with up to ~150
+            // overlays each; a store full of them sends every fetch to the
+            // same few hosts, which the browser throttles. Known overlays
+            // still refresh.
+            let mut hosts = std::collections::HashSet::new();
+            let mut known = std::collections::HashSet::new();
+            for p in store.iter() {
+                if let Some(u) = p.first_ws_underlay() {
+                    crate::client::admit_host(&mut hosts, &u);
+                }
+                known.insert(p.overlay.to_lowercase());
+            }
             for p in found {
-                store.upsert(p);
+                let new_host = p
+                    .first_ws_underlay()
+                    .is_some_and(|u| crate::client::admit_host(&mut hosts, &u));
+                if new_host || known.contains(&p.overlay.to_lowercase()) {
+                    store.upsert(p);
+                }
             }
             tracing::info!(target: "hoverfly::wasm",
                 "[daemon] discover round ok: found {} peer(s), store now {}", n, store.len());
