@@ -1,0 +1,141 @@
+name: deploy-upload
+
+# Build the upload dApp (apps/upload) and deploy it to Swarm through a local
+# hoverfly daemon with omnipin, the same way omnipin deploys its own docs.
+# Manually triggered: every deploy stamps with the bench batch and costs BZZ.
+#
+# Repository secrets:
+#   BENCH_BATCH  Postage batch ID (32-byte hex)
+#   BENCH_KEY    Batch owner's signer (32-byte hex)
+#   BENCH_NONCE  Overlay nonce (32-byte hex), keeps the upload overlay stable
+#   OMNIPIN_PK   Optional. Key allowed to set hoverfly.eth's contenthash; when
+#                unset the deploy only uploads and the summary carries the
+#                contenthash to set by hand.
+
+# The bench workflows stamp with the same batch. Running one at a time keeps
+# the shared slot-state cache below consistent.
+concurrency:
+  group: bench-mainnet
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+
+env:
+  ENS_NAME: hoverfly.eth
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+
+      # Slot counters must survive across runs (src/stamp_state.rs): a fresh
+      # runner would restart every bucket at index 0 and evict the chunks of
+      # every earlier upload to this batch, including the site itself.
+      - name: Restore stamp slot state
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.local/state/hoverfly/stamps
+          key: hoverfly-stamps-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: hoverfly-stamps-
+
+      - name: Start the hoverfly daemon
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/hoverfly"
+          cd "$RUNNER_TEMP/hoverfly"
+          gh release download -R omnipin/hoverfly -p 'hoverfly-*-x86_64-unknown-linux-gnu.tar.gz' -O - \
+            | tar -xz --strip-components=1
+          # The bundled peers.seed.json goes stale; use the hourly-refreshed one.
+          curl -fsSL --retry 3 -o peers.json https://raw.githubusercontent.com/omnipin/hoverfly-peers/main/peers.seed.json
+          # Started before the wasm build so the session pool fills meanwhile.
+          nohup ./hoverfly daemon --socket /tmp/hoverfly.sock --peerlist peers.json \
+            > /tmp/hoverfly.log 2>&1 &
+
+      - name: Install toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal --component rust-src
+          rustup target add wasm32-unknown-unknown --toolchain nightly
+
+      - uses: Swatinem/rust-cache@v2.9.1
+        with:
+          key: wasm32-threadless
+          cache-on-failure: true
+
+      # wasm-bindgen CLI must match the crate version in Cargo.lock.
+      - name: Install wasm-bindgen
+        run: |
+          curl -fL https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
+            | tar -xz -C "$HOME/.cargo/bin" --strip-components=1 wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen
+
+      - uses: pnpm/setup@v3
+        with:
+          runtime: node@24
+          working-directory: apps/upload
+
+      - name: Build the dApp
+        working-directory: apps/upload
+        run: |
+          ./build-wasm.sh
+          pnpm build
+          # Source maps only bloat the upload.
+          rm -f dist/__up__/*.map
+          test -f dist/__up__/worker.js
+          test -f dist/__up__/hoverfly/hoverfly_bg.wasm
+
+      - name: Deploy
+        env:
+          OMNIPIN_HOVERFLY_TOKEN: ${{ secrets.BENCH_BATCH }}
+          OMNIPIN_HOVERFLY_KEY: ${{ secrets.BENCH_KEY }}
+          OMNIPIN_HOVERFLY_NONCE: ${{ secrets.BENCH_NONCE }}
+          OMNIPIN_PK: ${{ secrets.OMNIPIN_PK }}
+        # pnpm skips versions younger than a day by default; always take the latest omnipin.
+        run: |
+          ens=()
+          if [ -n "$OMNIPIN_PK" ]; then ens=(--ens "$ENS_NAME"); fi
+          pnpm --config.minimum-release-age=0 dlx omnipin deploy apps/upload/dist \
+            --providers Hoverfly --strict "${ens[@]}" 2>&1 | tee /tmp/deploy.log
+
+      - name: Save stamp slot state
+        if: always()
+        uses: actions/cache/save@v5
+        with:
+          path: ~/.local/state/hoverfly/stamps
+          key: hoverfly-stamps-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Check retrieval
+        run: |
+          # omnipin prints `Open in a browser: https://<cid>.bzz.limo/`; the
+          # root is the last 32 bytes of the base32 CID.
+          cid=$(grep -oE 'https://b[a-z2-7]+\.bzz\.limo' /tmp/deploy.log | tail -1 | sed -E 's#https://##; s#\.bzz\.limo##')
+          if [ -z "$cid" ]; then echo "::error::no Swarm CID in the deploy log"; exit 1; fi
+          root=$(node -e '
+            const s = process.argv[1].slice(1), a = "abcdefghijklmnopqrstuvwxyz234567"
+            let bits = 0, v = 0, out = []
+            for (const c of s) { v = (v << 5) | a.indexOf(c); bits += 5; if (bits >= 8) { bits -= 8; out.push((v >> bits) & 255) } }
+            console.log(Buffer.from(out.slice(-32)).toString("hex"))' "$cid")
+          {
+            echo "## Swarm deploy"
+            echo "- root: \`$root\`"
+            echo "- CID: \`$cid\`"
+            echo "- https://bzz.limo/bzz/$root/"
+            echo "- ENS contenthash: \`0xe40101fa011b20$root\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for p in index.html __up__/app.js __up__/worker.js __up__/hoverfly/hoverfly.js __up__/hoverfly/hoverfly_bg.wasm; do
+            ok=
+            for i in $(seq 1 10); do
+              if curl -fsS -m 60 -o /dev/null "https://bzz.limo/bzz/$root/$p"; then ok=1; break; fi
+              sleep 30
+            done
+            if [ -n "$ok" ]; then echo "retrievable: $p"; else echo "::warning::$p not retrievable from bzz.limo yet"; fi
+          done
+
+      - name: Upload daemon log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: hoverfly-daemon-log
+          path: /tmp/hoverfly.log
