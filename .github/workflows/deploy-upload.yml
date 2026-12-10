@@ -55,21 +55,47 @@ jobs:
           nohup ./hoverfly daemon --socket /tmp/hoverfly.sock --peerlist peers.json \
             > /tmp/hoverfly.log 2>&1 &
 
+      # The npm package is the shared-memory build, which can't load without
+      # COOP/COEP, so the threadless wasm is built here and cached until the
+      # crate changes.
+      - name: Restore the threadless wasm
+        id: wasm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: apps/upload/pkg
+          key: upload-wasm-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'build.rs', 'src/**', 'proto/**', 'apps/upload/build-wasm.sh') }}
+
       - name: Install toolchain
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
         run: |
           rustup toolchain install nightly --profile minimal --component rust-src
           rustup target add wasm32-unknown-unknown --toolchain nightly
 
       - uses: Swatinem/rust-cache@v2.9.1
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
         with:
           key: wasm32-threadless
           cache-on-failure: true
 
       # wasm-bindgen CLI must match the crate version in Cargo.lock.
       - name: Install wasm-bindgen
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
         run: |
           curl -fL https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.130/wasm-bindgen-0.2.130-x86_64-unknown-linux-musl.tar.gz \
             | tar -xz -C "$HOME/.cargo/bin" --strip-components=1 wasm-bindgen-0.2.130-x86_64-unknown-linux-musl/wasm-bindgen
+
+      - name: Build the threadless wasm
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        working-directory: apps/upload
+        run: ./build-wasm.sh
+
+      # Saved right away so a failed deploy doesn't throw the build away.
+      - name: Save the threadless wasm
+        if: steps.wasm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: apps/upload/pkg
+          key: ${{ steps.wasm-cache.outputs.cache-primary-key }}
 
       - uses: pnpm/setup@v3
         with:
@@ -80,7 +106,6 @@ jobs:
       - name: Build the dApp
         working-directory: apps/upload
         run: |
-          ./build-wasm.sh
           pnpm build
           # Source maps only bloat the upload.
           rm -f dist/__up__/*.map
