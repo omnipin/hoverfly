@@ -39,6 +39,8 @@ export const PUSHER_URLS: string[] = [
  * throughput.
  */
 export const STATUS_TIMEOUT_MS = 8_000
+/** Allow a Render cold start plus push time, but bound even a partial stream. */
+export const PUSH_TIMEOUT_MS = 90_000
 /** True when the dApp should push through relays rather than in-browser p2p. */
 export function usePushers (): boolean { return PUSHER_URLS.length > 0 }
 
@@ -99,7 +101,8 @@ export const ASSET_PREFIX = '/__up__/'
 /** wasm-bindgen `--target web` entry, vendored from the repo's pkg/. */
 export const HOVERFLY_JS = `${ASSET_PREFIX}hoverfly/hoverfly.js`
 /** The hoverfly node Worker bundle (built by esbuild as a separate entry). */
-export const WORKER_JS = `${ASSET_PREFIX}worker.js`
+// Bypass gateway caches that still serve the old five-relay worker.
+export const WORKER_JS = `${ASSET_PREFIX}worker.js?v=bounded-push`
 
 // ---- peer seed (cold-start) ----
 /**
