@@ -12,7 +12,7 @@
 import {
   DEFAULT_BOOTSTRAP, DISCOVER_WAIT_SECS, HOVERFLY_JS, IDB_NAME, IDB_PEERS_KEY,
   IDB_STORE, MAINTENANCE_SECS, NETWORK_ID, PEERS_SEED_BUNDLED, PEERS_SEED_URL,
-  PUSHER_URLS, STATUS_POLL_SECS, STATUS_TIMEOUT_MS, UPLOAD_RETRIES, WARM_POOL, usePushers
+  PUSHER_URLS, PUSH_TIMEOUT_MS, STATUS_POLL_SECS, STATUS_TIMEOUT_MS, UPLOAD_RETRIES, WARM_POOL, usePushers
 } from './config.ts'
 import type { Req, Res } from './worker-protocol.ts'
 
@@ -293,21 +293,20 @@ async function withProgress<T> (c: HoverflyClient, run: () => Promise<T>): Promi
 /** One relay's `/v1/status`, best-effort: a sleeping free-tier instance just
  *  keeps its default priors instead of degrading routing for every lane. */
 async function fetchLaneStatus (baseUrl: string): Promise<unknown | undefined> {
+  const ctl = new AbortController()
+  const t = setTimeout(() => { ctl.abort() }, STATUS_TIMEOUT_MS)
   try {
-    const ctl = new AbortController()
-    const t = setTimeout(() => { ctl.abort() }, STATUS_TIMEOUT_MS)
     const resp = await fetch(`${baseUrl.replace(/\/+$/, '')}/v1/status`, { signal: ctl.signal })
-    clearTimeout(t)
     if (!resp.ok) return undefined
     return await resp.json()
-  } catch { return undefined }
+  } catch { return undefined } finally { clearTimeout(t) }
 }
 
 /** POST one dispatch, feeding each streamed NDJSON ack straight back into the
  *  session so the scheduler can retire chunks (and hedges) as they land. */
 async function postDispatch (
   session: UploadSession, lane: number, pushUrl: string, body: Uint8Array, batch: number,
-  onAck: () => void
+  onAck: () => void, pending: Set<AbortController>
 ): Promise<void> {
   const t0 = Date.now()
   let acked = 0
@@ -336,8 +335,12 @@ async function postDispatch (
     } catch { /* skip non-JSON */ }
   }
   let paymentRequired = false
+  const ctl = new AbortController()
+  pending.add(ctl)
+  const timer = setTimeout(() => { ctl.abort() }, PUSH_TIMEOUT_MS)
   try {
     const resp = await fetch(pushUrl, {
+      signal: ctl.signal,
       method: 'POST',
       body: body as BodyInit,
       headers: { 'content-type': 'application/octet-stream' }
@@ -350,7 +353,6 @@ async function postDispatch (
       // retired upfront, so this is the mid-run soft→hard flip path.
       if (resp.status === 402 || resp.status === 401) paymentRequired = true
     } else {
-      ok = true
       const reader = resp.body?.getReader()
       if (reader != null) {
         const dec = new TextDecoder()
@@ -366,9 +368,15 @@ async function postDispatch (
       } else {
         for (const line of (await resp.text()).split('\n')) handle(line)
       }
+      ok = true
     }
   } catch (e) {
-    log(`Pusher ${pushUrl} fetch failed: ${e instanceof Error ? e.message : String(e)}`)
+    if (session.acked >= session.chunkCount) return
+    const reason = ctl.signal.aborted ? `timed out after ${PUSH_TIMEOUT_MS / 1000}s` : String(e)
+    log(`Pusher ${pushUrl} fetch failed: ${reason} (${acked} acknowledged)`)
+  } finally {
+    clearTimeout(timer)
+    pending.delete(ctl)
   }
   // `ok` is the HTTP-level verdict; per-chunk outcomes were already reported.
   // 402/401 pauses via the dedicated path so chunks keep their attempts.
@@ -410,6 +418,7 @@ async function pushSession (session: UploadSession, lanes: string[]): Promise<st
   }
 
   const pushUrls = lanes.map(u => `${u.replace(/\/+$/, '')}/v1/push`)
+  const pending = new Set<AbortController>()
   let lastPost = 0
   const onAck = (): void => {
     // Must come from `session.acked`, not a local counter incremented per
@@ -419,6 +428,10 @@ async function pushSession (session: UploadSession, lanes: string[]): Promise<st
     // the `Math.min` clamp) while chunks were still genuinely outstanding —
     // i.e. "1755/1755" with no root, which is precisely the stuck-tail case.
     const done = session.acked
+    // The final ack can arrive on a hedge while the original POST is hung.
+    if (done >= total) {
+      for (const ctl of pending) ctl.abort()
+    }
     const now = Date.now()
     if (now - lastPost >= 150 || done >= total) {
       lastPost = now
@@ -431,7 +444,7 @@ async function pushSession (session: UploadSession, lanes: string[]): Promise<st
     if (session.done) break
     const req = session.nextRequest(Date.now())
     if (req != null) {
-      const p = postDispatch(session, req.lane, pushUrls[req.lane], req.body, req.batch, onAck)
+      const p = postDispatch(session, req.lane, pushUrls[req.lane], req.body, req.batch, onAck, pending)
       inflight.add(p)
       void p.finally(() => inflight.delete(p))
       continue
