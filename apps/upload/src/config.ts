@@ -27,9 +27,9 @@ export const PUSHER_URLS: string[] = [
   'https://hoverfly-pusher.onrender.com',
   'https://hoverfly-pusher-2.onrender.com',
   'https://hoverfly-pusher-3.onrender.com',
-  // Hugging Face Space — a different provider/IP-range from Render (probed:
-  // HF permits outbound TCP to bee nodes), for cross-provider lane diversity.
-  'https://ivam5567-hoverfly.hf.space'
+  // A self-hosted VPS lane, open (unmetered) like the Render ones but on a
+  // different provider and a dedicated IP, so it doesn't cold-start.
+  'https://pusher.browserbzz.link'
 ]
 /**
  * How long to wait for a relay's `/v1/status` before scheduling it on
