@@ -145,16 +145,19 @@ jobs:
           fi
 
       - name: Strip binary
-        # `strip` ships on every GHA runner image but only understands
-        # the host's ELF flavour. For cross-built targets we run the
-        # toolchain's strip from inside the cross docker image.
+        # LLVM handles FreeBSD ELF without a version-specific cross tool.
         run: |
           bin="target/${{ matrix.target }}/release/hoverfly"
           case "${{ matrix.target }}" in
             aarch64-unknown-linux-gnu)
               strip_bin=aarch64-linux-gnu-strip ;;
             x86_64-unknown-freebsd)
-              strip_bin=x86_64-unknown-freebsd13-strip ;;
+              if ! command -v llvm-strip >/dev/null; then
+                sudo apt-get update
+                sudo apt-get install -y llvm
+              fi
+              llvm-strip --strip-all "$bin"
+              exit 0 ;;
             *)
               strip "$bin"; exit 0 ;;
           esac
