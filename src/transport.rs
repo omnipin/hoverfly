@@ -74,6 +74,41 @@ pub const MAX_DIAL_PARK: Duration = Duration::from_secs(1);
 /// See `pkg/node/node.go::refreshRate`.
 pub const REFRESH_RATE_PLUR: u64 = 4_500_000;
 
+// Bee pkg/node/node.go: lightFactor applies to both refresh and debt limits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SessionRole {
+    Light,
+    Full,
+}
+
+impl SessionRole {
+    fn full_node(self) -> bool {
+        // Bee v2.8.5 rejects a full node forwarding away from the chunk.
+        // An originator can be closer than every member of its pool.
+        matches!(self, Self::Full)
+    }
+
+    fn factor(self) -> u64 {
+        if self.full_node() { 1 } else { 10 }
+    }
+
+    fn refresh(self) -> u64 {
+        REFRESH_RATE_PLUR / self.factor()
+    }
+
+    fn threshold(self) -> u64 {
+        SAFE_PEER_THRESHOLD_PLUR / self.factor()
+    }
+
+    fn ghost_limit(self) -> u64 {
+        GHOST_BALANCE_LIMIT_PLUR / self.factor()
+    }
+
+    fn prewarm(self) -> u64 {
+        self.ghost_limit() * GHOST_BALANCE_PREWARM_NUMERATOR / GHOST_BALANCE_PREWARM_DENOMINATOR
+    }
+}
+
 /// Per-peer balance ceiling we enforce client-side, matching weeb-3's
 /// `accounting::set_payment_threshold` (capped at `REFRESH_RATE * 2`).
 /// Bee disconnects at `payment_threshold × 1.25` (≥ 16.875M default), so
@@ -1204,6 +1239,14 @@ impl PeerSession {
         transport: &Transport,
         peer_addr: &Multiaddr,
     ) -> Result<Self, TransportError> {
+        Self::connect_as(transport, peer_addr, SessionRole::Full).await
+    }
+
+    pub(crate) async fn connect_as(
+        transport: &Transport,
+        peer_addr: &Multiaddr,
+        role: SessionRole,
+    ) -> Result<Self, TransportError> {
         // Pace dials to this peer under bee's per-IP libp2p connection
         // rate limiter (pkg/p2p/libp2p/libp2p.go::connLimiter — ~10 RPS /
         // burst 40 per /32). The dispatcher's session-rotation pattern
@@ -1235,7 +1278,7 @@ impl PeerSession {
         // we'd give up. Once the session is open, per-substream work uses
         // `config.timeout` instead — see the SessionState below.
         let dial_budget = transport.config.dial_timeout;
-        tokio::time::timeout(dial_budget, Self::connect_inner(transport, peer_addr))
+        tokio::time::timeout(dial_budget, Self::connect_inner(transport, peer_addr, role))
             .await
             .map_err(|_| TransportError::Timeout)?
     }
@@ -1243,6 +1286,7 @@ impl PeerSession {
     async fn connect_inner(
         transport: &Transport,
         peer_addr: &Multiaddr,
+        role: SessionRole,
     ) -> Result<Self, TransportError> {
         let peer_id = ensure_ws(peer_addr)?;
         let mut swarm = build_swarm(transport).await?;
@@ -1296,38 +1340,7 @@ impl PeerSession {
             &underlay,
             &transport.signer,
             transport.config.advertise.as_ref(),
-            // Advertise as full_node. Tried light_node empirically TWICE:
-            //
-            // Attempt 1 (May 2026, kept the full `REFRESH_RATE_PLUR=4.5M`):
-            // pool filled in ~300 ms (bee skips bin-saturation for
-            // lights) and then collapsed inside 30s as peers blocklisted
-            // us for over-debt — our outstanding balance (sized for full
-            // node) immediately overshot bee's 1.125M light disconnect
-            // limit.
-            //
-            // Attempt 2 (also May 2026, this time WITH the matched light
-            // `REFRESH_RATE_PLUR=450K` + `SAFE_PEER_THRESHOLD_PLUR=900K`):
-            // pool fills fast (<1s, confirms Pick bypass works), but
-            // upload throughput regresses 5-6× (30-40 KiB/s vs the
-            // full-node ~194 KiB/s baseline). The light refresh rate
-            // (450K/s of credit per peer per second) is genuinely the
-            // binding constraint at our buffer=128 concurrency: the
-            // dispatcher concentrates pushes on top-PO peers, those
-            // peers exhaust their per-second credit, and the dispatcher
-            // rotates through credit-saturated peers with ~3× more
-            // overdrafts than full-node mode.
-            //
-            // The fundamental trade-off: light mode bypasses the bin
-            // saturation gate (`Kad.Pick` at kademlia.go:1135-1149
-            // short-circuits to true for !FullNode) but accepts a 10×
-            // narrower accounting budget. For our high-concurrency
-            // upload workload the budget is the worse constraint.
-            //
-            // Conclusion: stay full_node=true. The earlier comment that
-            // "the dialer forces" was wrong (Pick IS called against us
-            // in the inbound-handshake handler at handshake.go:355), but
-            // light_node is still net-worse for throughput.
-            true,
+            role.full_node(),
         )
         .await?;
         let _peer_threshold = do_pricing(
@@ -1346,7 +1359,7 @@ impl PeerSession {
         // pending pushes simultaneously). The narrower cap forces
         // pseudosettles to happen more often but keeps the dispatch
         // queue from piling up.
-        let threshold_plur = SAFE_PEER_THRESHOLD_PLUR;
+        let threshold_plur = role.threshold();
 
         // Hive self-announcement (best-effort). Tell bee about
         // ourselves by sending a `Peers` envelope containing our own
@@ -1371,7 +1384,7 @@ impl PeerSession {
         // peersHandler never sees us, but the session still works
         // for outbound pushes. We log at debug and move on.
         #[cfg(not(target_arch = "wasm32"))]
-        if !hs_result.our_underlay.is_empty() {
+        if role.full_node() && !hs_result.our_underlay.is_empty() {
             let our_overlay = transport.signer.overlay().to_vec();
             let our_nonce = transport.signer.nonce().to_vec();
             // Bee rejects gossiped records with a zero timestamp, so we
@@ -1442,6 +1455,7 @@ impl PeerSession {
         let timeout = transport.config.timeout;
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCommand>(64);
         let state = std::sync::Arc::new(SessionState {
+            role,
             control,
             peer_id,
             peer_overlay: hs_result.peer_overlay,
@@ -1502,6 +1516,10 @@ impl PeerSession {
         self.state
             .ghost_balance_plur
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn needs_prewarm(&self) -> bool {
+        self.ghost_balance_plur() >= self.state.role.prewarm()
     }
 
     /// Push one chunk over a fresh substream on this session's connection,
@@ -1598,6 +1616,25 @@ struct AccountingState {
     last_settle: Option<web_time::Instant>,
 }
 
+#[test]
+fn light_origin_uses_bee_limits_including_inflight_debt() {
+    let role = SessionRole::Light;
+    assert!(!role.full_node(), "Bee rejects outward full-node pushes");
+    assert_eq!(role.refresh(), 450_000);
+    assert_eq!(role.prewarm(), 600_000);
+    assert_eq!(role.ghost_limit(), 1_200_000);
+    let mut acc = AccountingState {
+        reserve_plur: 0,
+        balance_plur: 890_000,
+        threshold_plur: role.threshold(),
+        last_settle: None,
+    };
+    assert!(acc.try_reserve(10_000));
+    assert!(!acc.try_reserve(1));
+    acc.balance_plur -= role.refresh();
+    assert!(acc.try_reserve(450_000));
+}
+
 impl AccountingState {
     /// `weeb-3::accounting::reserve`: atomically check
     /// `reserve + balance + price ≤ threshold` and, if so, add to reserve.
@@ -1620,6 +1657,7 @@ impl AccountingState {
 /// fetch task spawned on a session so they can race over the same
 /// libp2p connection.
 struct SessionState {
+    role: SessionRole,
     control: crate::protocols::stream_pool::Control,
     peer_id: PeerId,
     /// The peer's overlay from the handshake; bee prices a chunk by its own
@@ -1759,7 +1797,7 @@ impl SessionState {
             match err.map_or(DebitFate::Applied, debit_fate) {
                 DebitFate::Applied => {
                     acc.balance_plur = acc.balance_plur.saturating_add(price);
-                    acc.balance_plur >= REFRESH_RATE_PLUR
+                    acc.balance_plur >= self.role.refresh()
                 }
                 DebitFate::NotPrepared => false,
                 DebitFate::Unknown => {
@@ -2246,7 +2284,7 @@ impl SessionDriver {
                                 dead
                             }));
                             let ghost = self.state.ghost_balance_plur.load(Ordering::Relaxed);
-                            if ghost >= GHOST_BALANCE_LIMIT_PLUR && accept_new {
+                            if ghost >= self.state.role.ghost_limit() && accept_new {
                                 debug!(target: "hoverfly::transport",
                                     "session {} retiring at ghost_balance={} after {} pushes",
                                     self.state.peer_id, ghost, used);
@@ -2282,10 +2320,8 @@ impl SessionDriver {
                         // the session is already retiring — counting
                         // them would over-report N-fold.
                         let ghost = self.state.ghost_balance_plur.load(Ordering::Relaxed);
-                        let prewarm = GHOST_BALANCE_LIMIT_PLUR
-                            .saturating_mul(GHOST_BALANCE_PREWARM_NUMERATOR)
-                            / GHOST_BALANCE_PREWARM_DENOMINATOR;
-                        if ghost >= GHOST_BALANCE_LIMIT_PLUR {
+                        let prewarm = self.state.role.prewarm();
+                        if ghost >= self.state.role.ghost_limit() {
                             diag::DEAD_RETIRE_HIGH_GHOST.fetch_add(1, Ordering::Relaxed);
                         } else if ghost >= prewarm {
                             diag::DEAD_RETIRE_PREWARM_GHOST.fetch_add(1, Ordering::Relaxed);
@@ -2305,7 +2341,7 @@ impl SessionDriver {
                             self.state.peer_id, ghost);
                     } else {
                         let ghost = self.state.ghost_balance_plur.load(Ordering::Relaxed);
-                        if ghost >= GHOST_BALANCE_LIMIT_PLUR && accept_new {
+                        if ghost >= self.state.role.ghost_limit() && accept_new {
                             debug!(target: "hoverfly::transport",
                                 "session {} retiring at ghost_balance={}",
                                 self.state.peer_id, ghost);
@@ -2786,10 +2822,7 @@ where
         .expect("synthetic peer observed multiaddr is valid")
         .to_vec();
 
-    // No chequebook on chain, so advertise the zero address. We send
-    // full_node=true here (all callers do), but bee's chequebook gate
-    // only fires when the peer runs --chequebook-verification, which no
-    // mainnet peer enables by default — so the zero chequebook is fine.
+    // Match the outbound handshake's chequebook address.
     let our_chequebook = [0u8; 20];
 
     // Use the cached `(timestamp, signature)` pair so inbound and

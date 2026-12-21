@@ -10,12 +10,18 @@ the workloads we test is roughly 2-3×.
 ## What hoverfly is (for accounting purposes)
 
 hoverfly is a **light node**: it stores no chunks, keeps no reserve, and
-serves no pullsync. Functionally it is a client. But at the bee handshake it
-deliberately advertises **`full_node = true`** on every session it pushes
-or fetches over (see the call-site comment in `PeerSession::connect_inner`).
-The one exception is the discovery crawl (`Transport::discover_peers`),
-which handshakes as light: see "Discovery". This is a measured throughput
-decision, not an accident:
+serves no pullsync. Discovery handshakes as light. Dedicated fetch
+sessions retain the full-node accounting budget.
+
+Bee v2.8.5 rejects a full node forwarding a chunk to a peer farther away
+in XOR distance (`pkg/pushsync`, `ErrFwdOut`). An uploader can be closer
+than every peer in its pool, so retrying the same chunk can never succeed
+through those peers. Large upload pools start eight light dials alongside
+the full-budget dials. We prefer closer full-budget peers, then light
+sessions, then farther full-budget peers for compatibility with older Bee.
+Pools of 16 or fewer use light sessions throughout. Replacement dials keep
+the original role and accounting limits. Historical measurements before
+this rule:
 
 - Advertising `light` (`full_node = false`) was tried **twice** and both
   regressed:
@@ -29,17 +35,11 @@ decision, not an accident:
     regressed 5-6× (30-40 KiB/s vs the ~194 KiB/s full-node baseline). The
     light per-peer credit rate (450K PLUR/s) is the binding constraint at
     our concurrency.
-- **Trade-off:** light mode bypasses bee's bin-saturation gate (`Kad.Pick`
-  short-circuits `true` for `!FullNode`) but accepts a **10× narrower
-  accounting budget** (450K/s vs 4.5M/s per-peer refresh). For our
-  high-concurrency upload workload the budget is the worse constraint, so we
-  stay `full_node = true` and instead fight the bin-saturation gate with a
-  vanity overlay (see "Vanity overlay").
 
 We run no on-chain chequebook, so the v15 `chequebook_address` is always the
 zero address. Bee's chequebook-verification gate only fires when a peer runs
-`--chequebook-verification` **and** we advertise `full_node = true` — which
-we do — but no mainnet peer enables that flag by default, so the zero
+`--chequebook-verification` **and** we advertise `full_node = true` — but
+no mainnet peer enables that flag by default, so the zero
 chequebook is accepted.
 
 ## Discovery

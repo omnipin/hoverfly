@@ -33,8 +33,8 @@ use crate::peers::{DialResult, Peer, PeerStore};
 use crate::protocols::pushsync::PushsyncReceipt;
 use crate::signer::SwarmSigner;
 use crate::transport::{
-    GHOST_BALANCE_LIMIT_PLUR, GHOST_BALANCE_PREWARM_DENOMINATOR, GHOST_BALANCE_PREWARM_NUMERATOR,
-    PeerSession, PushOutcome, Transport, TransportError, is_connection_dead, peer_price,
+    PeerSession, PushOutcome, SessionRole, Transport, TransportError, is_connection_dead,
+    peer_price,
 };
 use nectar_primitives::address::SwarmAddress;
 
@@ -4139,6 +4139,7 @@ pub fn prepare_upload_bytes(
 /// a
 /// brand-new libp2p connection is dialed to reset bee's `ghostBalance`.
 struct SessionEntry {
+    role: SessionRole,
     overlay: SwarmAddress,
     overlay_hex: String,
     underlay: libp2p::Multiaddr,
@@ -4210,6 +4211,33 @@ struct SessionEntry {
     /// the cap is a cheap approximation: it caps concurrent debt
     /// per peer, forcing fan-out wider when a few peers saturate.
     inflight_pushes: std::sync::atomic::AtomicU32,
+}
+
+// Bee v2.8.5 compares the entire XOR distance, even when both POs match.
+// Prefer inward full-budget hops, then light origins, then legacy peers
+// that may still accept outward full-node pushes.
+fn push_route(role: SessionRole, ours: &[u8], peer: &[u8], chunk: &[u8]) -> u8 {
+    if role == SessionRole::Light {
+        return 1;
+    }
+    for ((a, b), c) in ours.iter().zip(peer).zip(chunk) {
+        if a != b {
+            return if a ^ c < b ^ c { 2 } else { 0 };
+        }
+    }
+    2
+}
+
+#[test]
+fn outward_pushes_prefer_light_even_at_equal_proximity() {
+    let ours = [0x80; 32];
+    let mut peer = ours;
+    peer[31] ^= 1;
+    let mut chunk = [0; 32];
+    assert!(push_route(SessionRole::Full, &ours, &peer, &chunk) > 1);
+    chunk[31] = 1;
+    assert!(push_route(SessionRole::Full, &ours, &peer, &chunk) < 1);
+    assert_eq!(push_route(SessionRole::Light, &ours, &peer, &chunk), 1);
 }
 
 impl SessionEntry {
@@ -4801,9 +4829,6 @@ const UPLOAD_NO_PROGRESS_SECS: u64 = 120;
 /// 500 ms retry penalty per failed dispatch, so the cap is a net
 /// improvement for typical workloads.
 const IN_FLIGHT_CAP: u32 = 4;
-
-const PREWARM_GHOST_BALANCE_PLUR: u64 =
-    GHOST_BALANCE_LIMIT_PLUR * GHOST_BALANCE_PREWARM_NUMERATOR / GHOST_BALANCE_PREWARM_DENOMINATOR;
 
 /// A long-lived pool of peer sessions usable across multiple uploads.
 /// Construct with [`SessionPool::open`]. Pre-warm rotation, mid-upload
@@ -5403,17 +5428,19 @@ async fn push_chunks_with_pool_inner(
                 // Storage-radius-aware sort (3 buckets, see long comment
                 // below). Sort lives inside build_order so the rebuilt
                 // candidate list is also PO-prioritised.
-                order.sort_by(|&a, &b| {
-                    let pa: u8 = chunk_addr.proximity(&pool[a].overlay).into();
-                    let pb: u8 = chunk_addr.proximity(&pool[b].overlay).into();
-                    let aor = |idx: usize, po: u8| -> u8 {
-                        match pool[idx].in_aor(po) {
-                            Some(true) => 0,
-                            None => 1,
-                            Some(false) => 2,
-                        }
+                order.sort_by_cached_key(|&i| {
+                    let entry = &pool[i];
+                    let route = push_route(
+                        entry.role, transport.signer().overlay(),
+                        entry.overlay.as_bytes(), &chunk.addr,
+                    );
+                    let po = u8::from(chunk_addr.proximity(&entry.overlay));
+                    let aor = match entry.in_aor(po) {
+                        Some(true) => 0,
+                        None => 1,
+                        Some(false) => 2,
                     };
-                    aor(a, pa).cmp(&aor(b, pb)).then(pb.cmp(&pa))
+                    (route, aor, std::cmp::Reverse(po))
                 });
                 order
             };
@@ -6049,7 +6076,6 @@ async fn push_chunks_with_pool_inner(
             //    (~500-1500 ms on mainnet). With the trigger, the prewarm
             //    happens in the background and the swap is instant.
             let session = entry.snapshot();
-            let ghost = session.ghost_balance_plur();
             let dead = !session.is_alive();
             // The dead-trigger is speculative: we don't know yet whether
             // bee is willing to talk to us again. If a prior prewarm /
@@ -6065,7 +6091,7 @@ async fn push_chunks_with_pool_inner(
                 .failure_strikes
                 .load(std::sync::atomic::Ordering::Relaxed);
             let dead_trigger_ok = dead && strikes == 0;
-            let trigger = ghost >= PREWARM_GHOST_BALANCE_PLUR || dead_trigger_ok;
+            let trigger = session.needs_prewarm() || dead_trigger_ok;
             if trigger
                 && entry
                     .prewarm_inflight
@@ -6085,12 +6111,12 @@ async fn push_chunks_with_pool_inner(
                 let entry = entry.clone();
                 #[cfg(not(target_arch = "wasm32"))]
                 prewarm_dials.push(Box::pin(async move {
-                    let res = transport.open_session(&underlay).await;
+                    let res = PeerSession::connect_as(transport, &underlay, entry.role).await;
                     (entry, res)
                 }) as futures::future::BoxFuture<'_, _>);
                 #[cfg(target_arch = "wasm32")]
                 prewarm_dials.push(Box::pin(async move {
-                    let res = transport.open_session(&underlay).await;
+                    let res = PeerSession::connect_as(transport, &underlay, entry.role).await;
                     (entry, res)
                 }) as futures::future::LocalBoxFuture<'_, _>);
             }
@@ -6357,8 +6383,7 @@ async fn push_chunks_with_pool_inner(
                         stall_announced = true;
                         warn!(target: "hoverfly::upload",
                             "upload stalled at {}/{} chunks after 5s without progress — \
-                             inflight={} pool={} eligible={} (dead={} at-inflight-cap={} dial-cooldown={}); \
-                             every chunk is waiting for a push slot",
+                             inflight={} pool={} eligible={} (dead={} at-inflight-cap={} dial-cooldown={})",
                             now, total, inflight.len(), entries.len(),
                             eligible, dead, cap_full, dead_cd);
                     }
@@ -6607,7 +6632,8 @@ async fn try_push_with_rotation(
                         "rotated to pre-warmed session for {}", entry.overlay_hex);
                     s
                 }
-                None => match transport.open_session(&entry.underlay).await {
+                None => match PeerSession::connect_as(transport, &entry.underlay, entry.role).await
+                {
                     Ok(s) => {
                         debug!(target: "hoverfly::upload",
                             "rotated session to {} (sync dial)", entry.overlay_hex);
@@ -7071,21 +7097,52 @@ async fn open_session_pool_into(
     let dial_parallelism = SESSION_DIAL_PARALLELISM.min(candidates.len().max(1));
     let mut iter = candidates.into_iter();
     let mut dialing = FuturesUnordered::new();
-    let dial = |overlay: SwarmAddress, overlay_hex: String, underlay: Multiaddr| async move {
+    // Reserve a small number of light-origin dials for outward pushes.
+    // Replace failed light dials in kind; once one lands, refill that dial
+    // slot with a full-budget session. Count existing lights on top-up.
+    let (size, lights) = match &sink {
+        PoolSink::Collect(_) => (max_sessions, 0),
+        PoolSink::Pool(pool) => {
+            let entries = pool.snapshot();
+            (
+                entries.len() + max_sessions,
+                entries
+                    .iter()
+                    .filter(|e| e.role == SessionRole::Light)
+                    .count(),
+            )
+        }
+    };
+    let light_slots = if size <= 16 {
+        dial_parallelism
+    } else {
+        8usize.saturating_sub(lights)
+    };
+    let dial = |overlay: SwarmAddress, overlay_hex: String, underlay: Multiaddr, role| async move {
         let started = web_time::Instant::now();
-        let result = transport.open_session(&underlay).await;
+        let result = PeerSession::connect_as(transport, &underlay, role).await;
         let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        (overlay, overlay_hex, underlay, result, rtt_ms)
+        (overlay, overlay_hex, underlay, role, result, rtt_ms)
     };
 
     // Seed initial in-flight window — wider than max_sessions to absorb
     // the high failure rate of mainnet peer dials.
-    for (overlay, overlay_hex, underlay) in iter.by_ref().take(dial_parallelism) {
-        dialing.push(dial(overlay, overlay_hex, underlay));
+    for (i, (overlay, overlay_hex, underlay)) in iter.by_ref().take(dial_parallelism).enumerate() {
+        let role = if i < light_slots {
+            SessionRole::Light
+        } else {
+            SessionRole::Full
+        };
+        dialing.push(dial(overlay, overlay_hex, underlay, role));
     }
 
     let mut added = 0usize;
-    while let Some((overlay, overlay_hex, underlay, res, rtt_ms)) = dialing.next().await {
+    while let Some((overlay, overlay_hex, underlay, role, res, rtt_ms)) = dialing.next().await {
+        let next_role = if res.is_err() || size <= 16 {
+            role
+        } else {
+            SessionRole::Full
+        };
         match res {
             Ok(session) => {
                 debug!(target: "hoverfly::upload",
@@ -7099,6 +7156,7 @@ async fn open_session_pool_into(
                     },
                 );
                 let entry = SessionEntry {
+                    role,
                     overlay,
                     overlay_hex,
                     underlay,
@@ -7143,7 +7201,7 @@ async fn open_session_pool_into(
         // Keep the in-flight window full so we don't sit waiting on a few
         // remaining timeouts when many candidates remain.
         if let Some((overlay, overlay_hex, underlay)) = iter.next() {
-            dialing.push(dial(overlay, overlay_hex, underlay));
+            dialing.push(dial(overlay, overlay_hex, underlay, next_role));
         }
     }
     info!(target: "hoverfly::upload",
