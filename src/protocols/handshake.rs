@@ -16,9 +16,8 @@
 //!      refused us.
 //!
 //! `full_node` is a parameter of [`run`]; the value hoverfly actually
-//! advertises is chosen by the caller (`transport.rs` passes
-//! `full_node = true` — a deliberate throughput/accounting tactic, see
-//! that call site's comment). We run no on-chain chequebook, so we
+//! advertises is chosen by the caller (light for discovery, full for
+//! fetch, mixed for upload). We run no on-chain chequebook, so we
 //! always send the zero `chequebook_address` to signal "no
 //! chequebook"; that's safe under either `full_node` value because bee's
 //! chequebook-verification gate only fires when the *peer* runs
@@ -140,9 +139,6 @@ where
     // We don't run a chequebook contract on chain, so we advertise the
     // zero address. Bee's chequebook verifier only fires when our peer
     // enables --chequebook-verification AND we advertise full_node=true.
-    // We DO advertise full_node=true (see transport.rs call site), but no
-    // mainnet peer enables --chequebook-verification by default, so the
-    // gate stays dormant and the zero chequebook is accepted.
     let our_chequebook = [0u8; 20];
 
     // Cached `(timestamp, signature)` per `(our_underlay,
